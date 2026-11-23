@@ -34,6 +34,14 @@ if __name__ == '__main__':
     print(f"solver: {info['status']}, {info['iterations']} iterations, "
           f"{info['solve_time']:.1f} s, cost {info['cost']:.4g}")
 
+
+    if not info['success']:
+        print(f"WARNING: no valid solution ({info['status']}), "
+            f"max constraint violation {np.max(np.abs(sol['g'].full())):.3g}. "
+            "The plots show IPOPT's last iterate, which does not satisfy the dynamics.")
+
+    print(f"max constraint violation: {np.max(np.abs(sol['g'].full())):.3g}")
+
     dt = ocp.dt
     N = ocp.N
     time = np.linspace(0, dt*N, N+1)
@@ -44,3 +52,5 @@ if __name__ == '__main__':
 
     if config['visualization']['animate']:
         visualize_3d(S_opt, dt)
+
+    
