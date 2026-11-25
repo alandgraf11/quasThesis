@@ -27,20 +27,25 @@ if __name__ == '__main__':
 
     # instantiate the OCP solver
     ocp = OCP_tracking(config=config, vehicle=vehicle)
-    # solve the OCP
-    sol = ocp.solve(s0, s_goal, fault=fault)
+    # first solve OCP nominal
+    sol_nom = ocp.solve(s0, s_goal)
+    # solve the OCP with the fault
+    sol = ocp.solve(s0, s_goal, fault=fault, warm=sol_nom)
     # extract the solution
     S_opt, U_opt, info = ocp.extract_sol(sol)
     print(f"solver: {info['status']}, {info['iterations']} iterations, "
-          f"{info['solve_time']:.1f} s, cost {info['cost']:.4g}")
+          f"{info['solve_time']:.1f} s, cost {info['cost']:.4g}, T = {info['T']:.2f} s")
 
+    # constraint violation: how far g lies outside [lbg, ubg] (0 when all constraints hold)
+    g_val = sol['g'].full().ravel()
+    viol = max(np.max(ocp.lbg - g_val), np.max(g_val - ocp.ubg), 0.0)
 
     if not info['success']:
         print(f"WARNING: no valid solution ({info['status']}), "
-            f"max constraint violation {np.max(np.abs(sol['g'].full())):.3g}. "
+            f"max constraint violation {viol:.3g} "
             "The plots show IPOPT's last iterate, which does not satisfy the dynamics.")
 
-    print(f"max constraint violation: {np.max(np.abs(sol['g'].full())):.3g}")
+    print(f"max constraint violation: {viol:.3g}")
 
     dt = ocp.dt
     N = ocp.N

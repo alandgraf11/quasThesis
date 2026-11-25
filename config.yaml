@@ -50,12 +50,25 @@ visualization:
   
 ocp:
   horizon: 200        # number of time steps
-  time_step: 0.1      # time step size [s] -> horizon 20 s
+  T_apollo: 208       # Apollo 11 high gate (TFI 8:26) -> touchdown (11:54) [s]
+  T_factor: 1.2       # T_max = T_factor * T_apollo
+  T_min: 1.0          # lower bound on T [s], keeps dt = T/N > 0
+  w_T: 0.0            # cost weight on the mission time T (0 = T only through the cost terms)
   # state weights, 18 values: p (3), v (3), q (4), w (3), u (5)
   # write small numbers as 1.0e-3, not 1e-3 (PyYAML reads 1e-3 as text)
   Q: [0.1, 0.1, 0.1,  1.0, 1.0, 1.0,  100.0, 100.0, 100.0, 100.0,  100.0, 100.0, 100.0,  0.0, 0.0, 0.0, 0.0, 0.0]
   # input weights, 5 values: u_dot = (delta_1, delta_2, m_x, m_y, m_z) rates
   R: [1.0, 1.0, 1.0, 1.0, 1.0]
+  
+  Q_pN: 10.0          # cost weight on the final distance from the target (x, y)  PLACEHOLDER
+
+  landing:            # touchdown tolerance set (stage 1d-0), hard constraints on the last OCP node
+      # PLACEHOLDERS (rough values) except v_z_max -> replace once the success criteria are fixed
+      r: 50.0            # landing radius around the target [m]
+      v_z_max: 1.0       # max sink rate at touchdown [m/s] (Apollo 11: about 0.9 m/s)
+      v_h_max: 0.5       # max horizontal speed, per axis [m/s]
+      tilt_max_deg: 2.0  # max tilt = angle of the thrust axis from vertical (yaw free) [deg]
+      w_max_deg: 1.0     # max angular rate, per axis [deg/s]
 
 
 batch:

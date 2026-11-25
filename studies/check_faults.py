@@ -90,15 +90,31 @@ s0 = veh.make_state(config['simulation']['initial_state'])
 s_goal = veh.make_state(config['simulation']['target_state'])
 results = {}
 
+sol_nom = None      # nominal solution, used as warm start for fault cases
+
 for fault in [nominal, weak1, slow1, out1]:
-    sol = ocp.solve(s0, s_goal, fault=fault)
+    sol = ocp.solve(s0, s_goal, fault=fault, warm=sol_nom)
+    if fault is nominal:
+        sol_nom = sol
     S, Ud, info = ocp.extract_sol(sol)
     tilt = np.degrees(2 * np.arccos(np.clip(np.abs(S[:, 6]), 0, 1)))   # angle away from upright
     print(f"\n  {fault['name']}: {info['status']}, {info['iterations']} iterations, "
-          f"{info['solve_time']:.1f} s, max tilt {tilt.max():.1f} deg")
+          f"{info['solve_time']:.1f} s, max tilt {tilt.max():.1f} deg, T = {info['T']:.2f}")
 
     check("solver succeeded",                     info['success'], True, tol=0)
-    check("ends on the ground at rest",           S[-1, 0:6], s_goal[0:6], tol=1e-3)
+        # it lands inside the tolerance set (stage 1d-0)
+    land = config['ocp']['landing']
+    sN = S[-1]                                                  # state at touchdown
+    tilt_N = np.degrees(np.arccos(1 - 2 * (sN[7]**2 + sN[8]**2)))   # thrust axis from vertical [deg]
+    dist_N = np.hypot(sN[0] - s_goal[0], sN[1] - s_goal[1])     # distance from the target [m]
+    print(f"      touchdown: dist {dist_N:.3f} m, v = {np.round(sN[3:6], 3)} m/s, tilt {tilt_N:.2f} deg, "
+          f"|w|max {np.degrees(np.abs(sN[10:13])).max():.2f} deg/s")
+    check("on the ground (z_N = 0)",            sN[2], 0, tol=1e-6)
+    check("inside the landing radius",          dist_N <= land['r'] + 1e-6, True, tol=0)
+    check("sink rate within [0, v_z_max]",      -land['v_z_max'] - 1e-6 <= sN[5] <= 1e-6, True, tol=0)
+    check("horizontal speed <= v_h_max",        np.all(np.abs(sN[3:5]) <= land['v_h_max'] + 1e-6), True, tol=0)
+    check("tilt <= tilt_max",                   tilt_N <= land['tilt_max_deg'] + 1e-3, True, tol=0)
+    check("angular rate <= w_max",              np.all(np.degrees(np.abs(sN[10:13])) <= land['w_max_deg'] + 1e-4), True, tol=0)
     check("|u_dot| <= rate limits of this fault", np.all(np.abs(Ud) <= fault['u_dot_max'] + 1e-6), True, tol=0)
 
     # re-simulate the optimal inputs WITH the fault -> same end state as the OCP

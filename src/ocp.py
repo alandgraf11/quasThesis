@@ -13,10 +13,14 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
 
     def init_solver(self, print_level=0):
         
-        dt = self.config['ocp']['time_step']    # time step size
-        N = self.config['ocp']['horizon']       # prediction horizon   
+        N = self.config['ocp']['horizon'] # number of time steps
+        T_max = self.config['ocp']['T_factor'] * self.config['ocp']['T_apollo'] # max mission time based on apollo 
+        T_min = self.config['ocp']['T_min'] # min mission time
+        w_T = self.config['ocp']['w_T'] # cost weight on mission time
         Q = ca.DM(np.diag(self.config['ocp']['Q']))   # state cost weights
         R = ca.DM(np.diag(self.config['ocp']['R']))   # control cost weights
+        land = self.config['ocp']['landing']          # touchdown tolerances 
+        Q_pN = self.config['ocp']['Q_pN']             # weight on the final distance from the target
 
         # casadi function of discrete dynamics
         n_states = self.dynamics.size1_in(0)
@@ -29,8 +33,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
                 # fault parameters: they enter the OCP as parameters -> no solver rebuild per fault
         lam = ca.SX.sym('lam', n_controls)
         b_f = ca.SX.sym('b_f', 6)
+        T = ca.SX.sym('T', N)
+        h = ca.SX.sym('h') # step size as an input of F
         f_fault = lambda x, u: self.vehicle.f_fault(x, u, lam, b_f)
-        F = ca.Function('F', [s, ctrl, lam, b_f], [rk4_step_ca(f_fault, s, ctrl, dt)])
+        F = ca.Function('F', [s, ctrl, lam, b_f, h], [rk4_step_ca(f_fault, s, ctrl, h)])
 
         # defining the cost (least squares)
         S = ca.SX.sym('S', n_states, N+1)
@@ -39,10 +45,12 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
 
         cost = 0
         for ii in range(N):
+            dt = T[ii] / N          # step size based on time and N steps
             e = S[:, ii] - S_goal[:, ii]
-            cost += ca.mtimes([e.T, Q, e]) + ca.mtimes([U[:, ii].T, R, U[:, ii]])
+            cost += dt * (ca.mtimes([e.T, Q, e]) + ca.mtimes([U[:, ii].T, R, U[:, ii]]))
         e_N = S[:, N] - S_goal[:, N]
         cost += ca.mtimes([e_N.T, Q, e_N])
+        cost += w_T * T[0]  
 
         # enforce the dynamics through constrains -> lbg and ubg
         g = []
@@ -51,13 +59,26 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         for ii in range(N):
             g.append(S[6:10, ii+1].T @ S[6:10, ii+1] - 1)
 
-            dyn_constraint = S[:, ii+1] - F(S[:, ii], U[:, ii], lam, b_f)
+            dyn_constraint = S[:, ii+1] - F(S[:, ii], U[:, ii], lam, b_f, T[ii] / N)
             g.append(dyn_constraint)
 
-                # terminal constraint: position and velocity of the goal are reached exactly
-        g.append(S[0:6, N] - S_goal[0:6, N])
-        g = ca.vertcat(*g)
-        lbg = ubg = np.zeros(g.shape[0])      
+            if ii < N -1:
+                g.append(T[ii+1] - T[ii])
+
+        # all constraints so far are equalities 
+        g_eq = ca.vertcat(*g)
+
+        # landing tolerance set (stage 1d-0): two inequalities on the last node
+        #   distance from the target: d2_N <= r^2
+        #   tilt: q_x^2 + q_y^2 <= sin^2(tilt_max / 2)   (cos(tilt) = 1 - 2 (q_x^2 + q_y^2); yaw stays free)
+        d2_N = (S[0, N] - S_goal[0, N])**2 + (S[1, N] - S_goal[1, N])**2   # squared distance from the target
+        cost += Q_pN * d2_N                             # incentive to land at the centre
+        tilt_max = np.deg2rad(land['tilt_max_deg'])
+        g_land = ca.vertcat(d2_N, S[7, N]**2 + S[8, N]**2)
+
+        g = ca.vertcat(g_eq, g_land)
+        lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf]])
+        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [land['r']**2, np.sin(tilt_max / 2)**2]])
 
         # constraints on decision variables (states and controls) -> lbx and ubx
         s_lb = np.full(n_states, -np.inf)
@@ -67,13 +88,26 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         s_ub[13:] = self.vehicle.u_ub
         u_lb = -self.vehicle.u_dot_max     # rate limits on the input u_dot
         u_ub = self.vehicle.u_dot_max       
-        lbx = np.concatenate([np.tile(s_lb, N+1), np.tile(u_lb, N)])
-        ubx = np.concatenate([np.tile(s_ub, N+1), np.tile(u_ub, N)])
+        lbx = np.concatenate([np.tile(s_lb, N+1), np.tile(u_lb, N), np.full(N, T_min)])
+        ubx = np.concatenate([np.tile(s_ub, N+1), np.tile(u_ub, N), np.full(N, T_max)])
+
+        # touchdown bounds on the last node (stage 1d-0); state order [p, v, q, w, u]
+        i_N = n_states * N                  # index where the last state starts in x
+        w_max = np.deg2rad(land['w_max_deg'])
+        lbx[i_N + 2] = 0.0                  # z_N = 0: on the ground
+        ubx[i_N + 2] = 0.0
+        lbx[i_N + 3:i_N + 5] = -land['v_h_max']    # |v_x|, |v_y| <= v_h_max
+        ubx[i_N + 3:i_N + 5] = land['v_h_max']
+        lbx[i_N + 5] = -land['v_z_max']     # -v_z_max <= v_z <= 0: sinking slowly
+        ubx[i_N + 5] = 0.0
+        lbx[i_N + 10:i_N + 13] = -w_max     # |w_x|, |w_y|, |w_z| <= w_max
+        ubx[i_N + 10:i_N + 13] = w_max
+
 
         # collecting all decision variables in one vector
         # the vector is called x, because this is the way casadi specifies the 
         # vector of decision variables; don't confuse it with the position x, which is a scalar
-        x = ca.vertcat(ca.vec(S), ca.vec(U))
+        x = ca.vertcat(ca.vec(S), ca.vec(U), T)
 
         # vector of parameters
         # benefit of specifying them as parameters: solver does not need to be
@@ -94,9 +128,22 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
 
         # creating the solver
         self.solver = ca.nlpsol('solver', 'ipopt', nlp, opts)
+        
+        # second solver for warm starts from an earlier solution (states AND multipliers).
+            # Without the multipliers IPOPT starts with a badly wrong Hessian and can need
+            # 1000s of iterations, or not converge at all (found 25 Nov with the landing set)
+        opts_warm = dict(opts)
+        opts_warm.update({
+            'ipopt.warm_start_init_point': 'yes',       # use the given multipliers
+            'ipopt.warm_start_bound_push': 1e-6,        # don't push the start away from the bounds
+            'ipopt.warm_start_mult_bound_push': 1e-6,
+            'ipopt.mu_init': 1e-4,                      # small barrier: we start close to a solution
+        })
+        self.solver_warm = ca.nlpsol('solver_warm', 'ipopt', nlp, opts_warm)
 
         self.N = N
-        self.dt = dt
+        self.T_min = T_min
+        self.T_max = T_max
         self.n_states = n_states
         self.n_controls = n_controls
         self.lbx = lbx
@@ -104,10 +151,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         self.lbg = lbg
         self.ubg = ubg
 
-    def solve(self, s0, s_goal, fault=None, x_init=None): # solving the OCP
+    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None): # solving the OCP
         # faul: dict from src.faults.make_fault; None -> nominal
-        # this function is vibe coded; don't worry too much about it, it's mostly ensuring
-        # that arrays have the right dimension
+        # this function is vibe coded; don't worry too much about it, it's mostly ensuring that arrays have the right dimension
+        # warm: solution of an earlier solve (e.g. the nominal case) -> warm start with its
         s0 = np.asarray(s0, dtype=float).ravel()
         s_goal = np.asarray(s_goal, dtype=float)    # s_goal can be defined for every time individually or identical for all time steps
         if s_goal.ndim == 1:                          
@@ -123,18 +170,28 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         n_S = self.n_states * (self.N + 1)
         lbx = self.lbx.copy()
         ubx = self.ubx.copy()
-        lbx[n_S:] = np.tile(-fault['u_dot_max'], self.N)
-        ubx[n_S:] = np.tile(fault['u_dot_max'], self.N)
+        n_U = self.n_controls * self.N
+        lbx[n_S:n_S + n_U] = np.tile(-fault['u_dot_max'], self.N)
+        ubx[n_S:n_S + n_U] = np.tile(fault['u_dot_max'], self.N)
 
-        if x_init is None:
-            # initial guess: the lander stays at s0 for the whole horizon, u_dot = 0
-            x_init = np.concatenate([np.tile(s0, self.N + 1),
-                                    np.zeros(self.n_controls * self.N)])
-        
+        if warm is not None:
+            # warm start: everything from the earlier solution, solved by the warm-start solver
+            solver = self.solver_warm
+            start = {'x0': warm['x'], 'lam_g0': warm['lam_g'], 'lam_x0': warm['lam_x']}
+        else:
+            solver = self.solver
+            if x_init is None:
+                # initial guess: the lander stays at s0 for the whole horizon, u_dot = 0
+                x_init = np.concatenate([np.tile(s0, self.N + 1),
+                                        np.zeros(self.n_controls * self.N),
+                                        np.full(self.N, T_init)])
+            start = {'x0': x_init}
+
         t0 = time.perf_counter()
-        sol = self.solver(x0=x_init, p=p,               # solving the OCP with the provided intial state and parameters
-                        lbx=lbx, ubx=ubx,
-                        lbg=self.lbg, ubg=self.ubg)
+        sol = solver(p=p, lbx=lbx, ubx=ubx,             # solving the OCP with the provided start and parameters
+                     lbg=self.lbg, ubg=self.ubg, **start)
+        self.last_solver = solver                        # extract_sol reads the stats of this one
+
         self.t_solve = time.perf_counter() - t0
         return sol
 
@@ -143,15 +200,19 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         n_S = self.n_states * (self.N + 1)
 
         S_opt = x_opt[:n_S].reshape(self.N + 1, self.n_states)   # (N+1, N_states)
-        U_opt = x_opt[n_S:].reshape(self.N, self.n_controls)     # (N,   N_controls)
+        n_U = self.n_controls * self.N
+        U_opt = x_opt[n_S:n_S + n_U].reshape(self.N, self.n_controls)     # (N,   N_controls)
+        T_opt = x_opt[-1]
+        self.dt = T_opt / self.N
 
-        stats = self.solver.stats()
+        stats = self.last_solver.stats()
         info = {
             'success': stats['success'],
             'status': stats['return_status'],
             'iterations': stats.get('iter_count'),
             'solve_time': self.t_solve,
             'cost': float(sol['f']),
+            'T': T_opt,
         }
 
         return S_opt, U_opt, info
