@@ -56,6 +56,14 @@ part_weak = tau_of(u_test, weak1) - tau_of(u_no1, weak1)        # what engine 1 
 part_nom = tau_of(u_test, nominal) - tau_of(u_no1, nominal)
 check("engine 1 weak (0.8): contribution x 0.8",  part_weak, 0.8 * part_nom, tol=1e-9)
 
+# --- check 3b: weak engine keeps the thrust floor; same thrust range as a cap ---
+cap1 = make_fault(veh, 'cap', 0, 0.8)
+check("engine 1 weak (0.8): command floor = delta_min / 0.8", weak1['u_lb'][0], veh.u_lb[0] / 0.8, tol=1e-12)
+_, tau_weak = acs_corners(veh, weak1, which=(0,))
+_, tau_cap = acs_corners(veh, cap1, which=(0,))
+check("engine 1 weak (0.8) and cap (0.8): same thrust range", tau_weak, tau_cap, tol=1e-9)
+
+
 # --- check 4: stuck engine = out + constant shift --------------------------
 stuck2 = make_fault(veh, 'stuck', 1, 0.3)
 out2 = make_fault(veh, 'out', 1)
@@ -92,7 +100,9 @@ results = {}
 
 sol_nom = None      # nominal solution, used as warm start for fault cases
 
-for fault in [nominal, weak1, slow1, out1]:
+cap03 = make_fault(veh, 'cap', 0, 0.3)   # cap below what the lander uses (hover ~0.28, peaks ~0.33)
+
+for fault in [nominal, weak1, slow1, out1, cap03]:
     sol = ocp.solve(s0, s_goal, fault=fault, warm=sol_nom)
     if fault is nominal:
         sol_nom = sol
@@ -101,8 +111,11 @@ for fault in [nominal, weak1, slow1, out1]:
     print(f"\n  {fault['name']}: {info['status']}, {info['iterations']} iterations, "
           f"{info['solve_time']:.1f} s, max tilt {tilt.max():.1f} deg, T = {info['T']:.2f}")
 
+    print(f"      |q| check: max offset {info['q_norm_max_err']:.1e}, {info['q_norm_n_off']} of {ocp.N + 1} nodes above {config['ocp']['q_norm_tol']:.0e}")
     check("solver succeeded",                     info['success'], True, tol=0)
-        # it lands inside the tolerance set (stage 1d-0)
+    check("|q| = 1 on every node",                info['q_norm_n_off'], 0, tol=0)
+
+    # it lands inside the tolerance set (stage 1d-0)
     land = config['ocp']['landing']
     sN = S[-1]                                                  # state at touchdown
     tilt_N = np.degrees(np.arccos(1 - 2 * (sN[7]**2 + sN[8]**2)))   # thrust axis from vertical [deg]
@@ -115,6 +128,12 @@ for fault in [nominal, weak1, slow1, out1]:
     check("horizontal speed <= v_h_max",        np.all(np.abs(sN[3:5]) <= land['v_h_max'] + 1e-6), True, tol=0)
     check("tilt <= tilt_max",                   tilt_N <= land['tilt_max_deg'] + 1e-3, True, tol=0)
     check("angular rate <= w_max",              np.all(np.degrees(np.abs(sN[10:13])) <= land['w_max_deg'] + 1e-4), True, tol=0)
+    sink = config['ocp']['sink_rate']
+    sink_margin = sink['v_td'] + S[:, 2] / sink['T_ti'] + S[:, 5]   # >= 0 where the limit holds, 0 where it is active
+    print(f"      sink-rate limit: smallest margin {sink_margin.min():.3f} m/s at t = {np.argmin(sink_margin) * ocp.dt:.1f} s, "
+          f"active on {np.sum(sink_margin < 1e-4)} of {ocp.N + 1} nodes")
+    check("sink-rate limit holds",                np.all(sink_margin >= -1e-6), True, tol=0)
+    check("u inside the bounds of this fault",   np.all((S[:, 13:] >= fault['u_lb'] - 1e-6) & (S[:, 13:] <= fault['u_ub'] + 1e-6)), True, tol=0)
     check("|u_dot| <= rate limits of this fault", np.all(np.abs(Ud) <= fault['u_dot_max'] + 1e-6), True, tol=0)
 
     # re-simulate the optimal inputs WITH the fault -> same end state as the OCP
@@ -131,6 +150,25 @@ check("engine 1 out: lander tilts (> 10 deg) to cancel the side force",
       results[out1['name']].max() > 10, True, tol=0)
 check("no fault: lander stays upright", results[nominal['name']].max(), 0, tol=1e-6)
 
+
+print("\n=== part C: an unrecoverable case stops at the iteration cap ===")
+# burn start, engine 1 out: one engine (22 kN) < weight (15455 kg * 1.62 m/s^2 = 25 kN) -> no landing possible
+cfg_bs = dict(config, vehicle=dict(config['vehicle'], snapshot='burn_start'))
+veh_bs = Vehicle(cfg_bs)
+ocp_bs = OCP_tracking(cfg_bs, veh_bs)
+s0_bs = veh_bs.make_state(config['simulation']['initial_state'])
+sol_bs = ocp_bs.solve(s0_bs, s_goal, fault=make_fault(veh_bs, 'out', 0), warm=ocp_bs.solve(s0_bs, s_goal))
+_, _, info = ocp_bs.extract_sol(sol_bs)
+print(f"  burn start, delta_1 out: {info['status']}, {info['iterations']} iterations, {info['solve_time']:.1f} s")
+# precondition: one engine can't carry the lander, otherwise this case is not unrecoverable
+F_one = float(veh_bs.B[2, 1])                  # vertical thrust of the remaining engine at full throttle [N]
+W = veh_bs.mass * veh_bs.g                     # weight [N]
+print(f"  remaining engine {F_one / 1e3:.1f} kN vs weight {W / 1e3:.1f} kN")
+if F_one < W:
+    check("unrecoverable: solver does not report success", info['success'], False, tol=0)
+    check("unrecoverable: stops within max_iter", info['iterations'] <= config['ocp']['max_iter'], True, tol=0)
+else:
+    print("  SKIP  part C: with this vehicle data one engine can carry the lander -> pick another unrecoverable case")
 
 
 # --- summary -------------------------------------------------------------

@@ -47,8 +47,11 @@ for snap in config['vehicle']['snapshots']:
     S, Ud, info = ocp.extract_sol(sol)        # S: (N+1, 18) states, Ud: (N, 5) inputs u_dot
     print(f"      solver: {info['status']}, {info['iterations']} iterations, {info['solve_time']:.1f} s, T = {info['T']:.2f} s")
 
+    print(f"      |q| check: max offset {info['q_norm_max_err']:.1e}, {info['q_norm_n_off']} of {ocp.N + 1} nodes above {config['ocp']['q_norm_tol']:.0e}")
+
     # ------- check 1: the solver found a solution -------
     check("solver succeeded", info['success'], True, tol=0)
+    check("|q| = 1 on every node (no norm constraint, RK4 keeps it)", info['q_norm_n_off'], 0, tol=0)
 
     # -------- check 2: symmetric landing -------
     check("delta_1 = delta_2 everywhere",   S[:, 13], S[:, 14], tol=1e-6)
@@ -62,6 +65,11 @@ for snap in config['vehicle']['snapshots']:
     check("u <= upper bound",   np.all(S[:, U] <= veh.u_ub + eps), True, tol=0)
     check("|u_dot| <= rate limit", np.all(np.abs(Ud) <= veh.u_dot_max + eps), True, tol=0)
     check("z >= 0 (not below ground)", np.all(S[:, 2] >= -eps), True, tol=0)
+    sink = config['ocp']['sink_rate']
+    sink_margin = sink['v_td'] + S[:, 2] / sink['T_ti'] + S[:, 5]   # >= 0 where the limit holds, 0 where it is active
+    print(f"sink-rate limit: smallest margin {sink_margin.min():.3f} m/s at t = {np.argmin(sink_margin) * ocp.dt:.1f} s, "
+          f"active on {np.sum(sink_margin < 1e-4)} of {ocp.N + 1} nodes")
+    check("sink-rate limit holds (also at node N, through the v_z bound)", np.all(sink_margin >= -eps), True, tol=0)
 
     
     # ------- check 4: it lands inside the tolerance set (stage 1d-0) -------

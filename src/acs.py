@@ -12,7 +12,7 @@ def acs_corners(vehicle, fault, which=(0,1,2,3,4)):
     for combo in itertools.product([0, 1], repeat=len(which)): # all lower/upper combinations
         u = np.zeros(vehicle.n_u)
         for k, i in enumerate(which):
-            u[i] = vehicle.u_ub[i] if combo[k] == 1 else vehicle.u_lb[i]
+            u[i] = fault['u_ub'][i] if combo[k] == 1 else fault['u_lb'][i]   # bounds of this fault
         u_list.append(u)
     u = np.array(u_list)
     tau = (u * fault['lam']) @ B.T + fault['b_f']                  # one row per corner

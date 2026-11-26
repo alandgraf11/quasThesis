@@ -19,6 +19,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         w_T = self.config['ocp']['w_T'] # cost weight on mission time
         Q = ca.DM(np.diag(self.config['ocp']['Q']))   # state cost weights
         R = ca.DM(np.diag(self.config['ocp']['R']))   # control cost weights
+        sink = self.config['ocp']['sink_rate']        # sink-rate limit (Apollo abort line)
         land = self.config['ocp']['landing']          # touchdown tolerances 
         Q_pN = self.config['ocp']['Q_pN']             # weight on the final distance from the target
 
@@ -56,9 +57,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         g = []
         g.append(S[:, 0] - s0)
 
+        # no |q| = 1 constraint: RK4 already keeps |q| at 1 (to ~1e-11), so the norm rows were
+        # redundant with the dynamics -> rank-deficient Jacobian, IPOPT stalled (found 26 Nov).
+        # extract_sol checks |q| after every solve instead (q_norm_max_err, q_norm_n_off)
         for ii in range(N):
-            g.append(S[6:10, ii+1].T @ S[6:10, ii+1] - 1)
-
             dyn_constraint = S[:, ii+1] - F(S[:, ii], U[:, ii], lam, b_f, T[ii] / N)
             g.append(dyn_constraint)
 
@@ -76,9 +78,15 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         tilt_max = np.deg2rad(land['tilt_max_deg'])
         g_land = ca.vertcat(d2_N, S[7, N]**2 + S[8, N]**2)
 
-        g = ca.vertcat(g_eq, g_land)
-        lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf]])
-        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [land['r']**2, np.sin(tilt_max / 2)**2]])
+        # sink-rate limit (Apollo abort line) at nodes 1 ... N-1:
+        #   -v_z <= v_td + z / T_ti   ->   v_z + z / T_ti >= -v_td   (linear in the state)
+        #   node N is left out: with z_N = 0 it is v_z,N >= -v_td, the same as the touchdown bound
+        #   (v_td = v_z_max) -> a duplicate row (redundant constraints made IPOPT stall, 26 Nov)
+        g_sink = ca.vertcat(*[S[5, k] + S[2, k] / sink['T_ti'] for k in range(1, N)])
+
+        g = ca.vertcat(g_eq, g_land, g_sink)
+        lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td'])])
+        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [land['r']**2, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf)])
 
         # constraints on decision variables (states and controls) -> lbx and ubx
         s_lb = np.full(n_states, -np.inf)
@@ -123,6 +131,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         opts = {                # solver options
             'ipopt.print_level': print_level, # print_level=0 -> minimal; print_level=5 -> maximal
             'print_time': False,
+            'ipopt.max_iter': self.config['ocp']['max_iter'],   # cap: unrecoverable runs stop here (reproducible, unlike a CPU-time cap)
             # 'error_on_fail': False,
         }
 
@@ -164,7 +173,6 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
 
         if fault is None:
             fault = make_fault(self.vehicle)            # nominal
-        p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f']])
 
         # rate limits of this fault (a slow actuator only changes these bounds)
         n_S = self.n_states * (self.N + 1)
@@ -173,6 +181,15 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         n_U = self.n_controls * self.N
         lbx[n_S:n_S + n_U] = np.tile(-fault['u_dot_max'], self.N)
         ubx[n_S:n_S + n_U] = np.tile(fault['u_dot_max'], self.N)
+
+        # actuator bounds of this fault (a cap or a raised throttle floor) on every node
+        lbx[:n_S].reshape(self.N + 1, self.n_states)[:, 13:] = fault['u_lb']
+        ubx[:n_S].reshape(self.N + 1, self.n_states)[:, 13:] = fault['u_ub']
+
+        # the fault acts at once: actuators outside the new bounds jump onto them
+        s0 = s0.copy()
+        s0[13:] = np.clip(s0[13:], fault['u_lb'], fault['u_ub'])
+        p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f']])
 
         if warm is not None:
             # warm start: everything from the earlier solution, solved by the warm-start solver
@@ -214,5 +231,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             'cost': float(sol['f']),
             'T': T_opt,
         }
+
+        # check only (no constraint): how far |q| is from 1 on the nodes
+        q_err = np.abs(np.linalg.norm(S_opt[:, 6:10], axis=1) - 1)
+        info['q_norm_max_err'] = q_err.max()                                        # largest offset
+        info['q_norm_n_off'] = int(np.sum(q_err > self.config['ocp']['q_norm_tol']))  # nodes outside the tolerance
 
         return S_opt, U_opt, info

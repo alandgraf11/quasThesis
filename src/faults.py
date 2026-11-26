@@ -10,16 +10,26 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
     #   value     weak:  remaining effectiveness lam_i (0 ... 1)
     #             stuck: value the actuator is stuck at (e.g. throttle 0.4)
     #             slow:  remaining fraction of the rate limit (0 ... 1)
+    #             cap:   new upper bound of the actuator (e.g. throttle 0.8)
 
     lam = np.ones(vehicle.n_u)                  # 1 = healthy
     b_f = np.zeros(6)                           # no constant extra force / moment
     u_dot_max = vehicle.u_dot_max.copy()        # nominal rate limits
+    u_lb = vehicle.u_lb.astype(float)           # actuator bounds (float copies); a cap or a raised throttle floor changes them
+    u_ub = vehicle.u_ub.astype(float)
     i = actuator
 
     if kind == 'none':
         pass
     elif kind == 'weak':
         lam[i] = value
+        if i < 2:
+            # main engine: the thrust floor stays at delta_min of the NOMINAL max thrust,
+            # so the command floor rises to delta_min / lam (otherwise lam * delta_min < delta_min)
+            if value < vehicle.u_lb[i]:
+                raise ValueError(f"weak engine with lam = {value} < delta_min = {vehicle.u_lb[i]}: "
+                                 "the thrust floor can't be reached")
+            u_lb[i] = vehicle.u_lb[i] / value
     elif kind == 'out':
         lam[i] = 0.0
     elif kind == 'stuck':
@@ -27,6 +37,8 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
         b_f = np.array(vehicle.B[:, i]).ravel() * value # const b_i * value stays instead
     elif kind == 'slow':
         u_dot_max[i] = u_dot_max[i] * value
+    elif kind == 'cap':
+        u_ub[i] = value         # the actuator can't go above value (full effectiveness below it)
     else: 
         raise ValueError(f"unknown fault kind '{kind}'")
 
@@ -35,6 +47,6 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
     else: 
         name = f"{ACTUATOR_NAMES[i]} {kind}" + (f" ({value})" if value is not None else "")
 
-    return {'name': name, 'lam': lam, 'b_f': b_f, 'u_dot_max': u_dot_max,
+    return {'name': name, 'lam': lam, 'b_f': b_f, 'u_dot_max': u_dot_max, 'u_lb': u_lb, 'u_ub': u_ub,
             'kind': kind, 'actuator': actuator, 'value': value}
     
