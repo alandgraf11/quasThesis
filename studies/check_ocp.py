@@ -1,3 +1,4 @@
+import copy 
 import numpy as np
 import yaml
 import matplotlib.pyplot as plt
@@ -23,8 +24,8 @@ def check(name, value, expected, tol):
 
 
 def make_state(u, p=(0, 0, 0), v=(0, 0, 0), q=(1, 0, 0, 0), w=(0, 0, 0)):
-    # builds the 18 states [p, v, q, w, u]
-    return np.concatenate([p, v, q, w, u]).astype(float)
+    # builds the 19 states [p, v, q, w, u, m]; m = start mass of the current vehicle (veh, set in the loop)
+    return np.concatenate([p, v, q, w, u, [veh.mass]]).astype(float)
 
 
 # where each part sits in the state vector
@@ -52,6 +53,10 @@ for snap in config['vehicle']['snapshots']:
     # ------- check 1: the solver found a solution -------
     check("solver succeeded", info['success'], True, tol=0)
     check("|q| = 1 on every node (no norm constraint, RK4 keeps it)", info['q_norm_n_off'], 0, tol=0)
+    print(f"      fuel: main engines {info['fuel']:.1f} kg (m_N = {info['m_N']:.1f} kg), RCS {info['rcs_fuel']:.2f} kg")
+    if veh.mass_model == 'table':
+        check("m >= m_dry on every node", np.all(S[:, veh.i_m] >= veh.m_dry - 1e-4), True, tol=0)
+        check("m never increases",        np.all(np.diff(S[:, veh.i_m]) <= 1e-9), True, tol=0)
 
     # -------- check 2: symmetric landing -------
     check("delta_1 = delta_2 everywhere",   S[:, 13], S[:, 14], tol=1e-6)
@@ -95,7 +100,28 @@ for snap in config['vehicle']['snapshots']:
     check("re-simulated end state = OCP end state", s, S[-1], tol=1e-4)
 
     results[snap] = (veh, S)
-    
+
+
+    # ------- check 6: the propellant limits the landing (stage 3, m >= m_dry) -------
+if config['vehicle']['mass_model'] == 'table':
+    print("\n=== propellant limit: 50 m landing (touchdown snapshot) with little propellant above m_dry ===")
+    m_dry = config['vehicle']['m_dry']
+    for extra, lands in [(150, True), (100, False)]:            # a 50 m landing needs about 110 kg
+        cfg = copy.deepcopy(config)
+        cfg['vehicle']['snapshot'] = 'touchdown'
+        cfg['vehicle']['snapshots']['touchdown']['m_start'] = m_dry + extra
+        veh_f = Vehicle(cfg)
+        ocp_f = OCP_tracking(cfg, veh_f)
+        sol = ocp_f.solve(veh_f.make_state(cfg['simulation']['initial_state']),
+                          veh_f.make_state(cfg['simulation']['target_state']))
+        S, Ud, info = ocp_f.extract_sol(sol)
+        print(f"      {extra} kg above m_dry: {info['status']}, {info['iterations']} iterations, "
+              f"used {info['fuel']:.1f} kg, m_N - m_dry = {info['m_N'] - m_dry:+.2f} kg")
+        check(f"{extra} kg propellant: " + ("lands" if lands else "not enough -> no success"), info['success'], lands, tol=0)
+        if lands:   # (a failed run's last iterate is no solution; IPOPT relaxes bounds by ~1e-8 * |bound| ~ 7e-5 kg)
+            check(f"{extra} kg propellant: m >= m_dry on every node", np.all(S[:, veh_f.i_m] >= m_dry - 1e-4), True, tol=0)
+
+
 
     # ------- summary -------
 print()

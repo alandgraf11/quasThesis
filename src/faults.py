@@ -17,6 +17,7 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
     u_dot_max = vehicle.u_dot_max.copy()        # nominal rate limits
     u_lb = vehicle.u_lb.astype(float)           # actuator bounds (float copies); a cap or a raised throttle floor changes them
     u_ub = vehicle.u_ub.astype(float)
+    flow = np.array([1.0, 1.0, 0.0])            # fuel flow [f_1, f_2, f_c]: m_dot = -mdot_max (f_1 delta_1 + f_2 delta_2 + f_c)
     i = actuator
 
     if kind == 'none':
@@ -30,10 +31,17 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
                 raise ValueError(f"weak engine with lam = {value} < delta_min = {vehicle.u_lb[i]}: "
                                  "the thrust floor can't be reached")
             u_lb[i] = vehicle.u_lb[i] / value
+            # fuel flow stays prop. to the commanded delta (flow[i] = 1): burns like a healthy engine,
+            # gives only lam * thrust (interim, open question MC_7)
     elif kind == 'out':
         lam[i] = 0.0
+        if i < 2:
+            flow[i] = 0.0       # a dead engine burns nothing
     elif kind == 'stuck':
         lam[i] = 0.0 # commands no itput
+        if i < 2:
+            flow[i] = 0.0       # the command does nothing ...
+            flow[2] += value    # ... but the engine keeps burning at delta* = value
         b_f = np.array(vehicle.B[:, i]).ravel() * value # const b_i * value stays instead
     elif kind == 'slow':
         u_dot_max[i] = u_dot_max[i] * value
@@ -47,6 +55,6 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
     else: 
         name = f"{ACTUATOR_NAMES[i]} {kind}" + (f" ({value})" if value is not None else "")
 
-    return {'name': name, 'lam': lam, 'b_f': b_f, 'u_dot_max': u_dot_max, 'u_lb': u_lb, 'u_ub': u_ub,
+    return {'name': name, 'lam': lam, 'b_f': b_f, 'u_dot_max': u_dot_max, 'u_lb': u_lb, 'u_ub': u_ub, 'flow': flow,
             'kind': kind, 'actuator': actuator, 'value': value}
     

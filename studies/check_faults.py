@@ -15,6 +15,8 @@ with open("config.yaml", "r") as f:
 config['vehicle']['snapshot'] = 'touchdown'
 veh = Vehicle(config)
 B = np.array(veh.B)
+# part A checks the fault structure against the constant B -> a stage-1 (snapshot) vehicle
+veh_a = Vehicle(dict(config, vehicle=dict(config['vehicle'], mass_model='snapshot')))
 
 n_failed = 0
 
@@ -30,8 +32,8 @@ def check(name, value, expected, tol):
 
 def tau_of(u, fault):
     # forces / moments of the casadi model for actuator values u (position etc. don't matter)
-    s = veh.make_state(np.zeros(12), u=u)
-    return np.array(veh.tau_fault(s, fault['lam'], fault['b_f'])).ravel()
+    s = veh_a.make_state(np.zeros(12), u=u)
+    return np.array(veh_a.tau_fault(s, fault['lam'], fault['b_f'])).ravel()
 
 nominal = make_fault(veh)
 u_test = np.array([0.7, 0.4, 0.2, -0.3, 0.5])        # some actuator values inside U
@@ -114,6 +116,9 @@ for fault in [nominal, weak1, slow1, out1, cap03]:
     print(f"      |q| check: max offset {info['q_norm_max_err']:.1e}, {info['q_norm_n_off']} of {ocp.N + 1} nodes above {config['ocp']['q_norm_tol']:.0e}")
     check("solver succeeded",                     info['success'], True, tol=0)
     check("|q| = 1 on every node",                info['q_norm_n_off'], 0, tol=0)
+    print(f"      fuel: main engines {info['fuel']:.1f} kg (m_N = {info['m_N']:.1f} kg), RCS {info['rcs_fuel']:.2f} kg")
+    if veh.mass_model == 'table':
+        check("m >= m_dry on every node",         np.all(S[:, veh.i_m] >= veh.m_dry - 1e-4), True, tol=0)
 
     # it lands inside the tolerance set (stage 1d-0)
     land = config['ocp']['landing']
@@ -133,11 +138,11 @@ for fault in [nominal, weak1, slow1, out1, cap03]:
     print(f"      sink-rate limit: smallest margin {sink_margin.min():.3f} m/s at t = {np.argmin(sink_margin) * ocp.dt:.1f} s, "
           f"active on {np.sum(sink_margin < 1e-4)} of {ocp.N + 1} nodes")
     check("sink-rate limit holds",                np.all(sink_margin >= -1e-6), True, tol=0)
-    check("u inside the bounds of this fault",   np.all((S[:, 13:] >= fault['u_lb'] - 1e-6) & (S[:, 13:] <= fault['u_ub'] + 1e-6)), True, tol=0)
+    check("u inside the bounds of this fault",   np.all((S[:, 13:18] >= fault['u_lb'] - 1e-6) & (S[:, 13:18] <= fault['u_ub'] + 1e-6)), True, tol=0)
     check("|u_dot| <= rate limits of this fault", np.all(np.abs(Ud) <= fault['u_dot_max'] + 1e-6), True, tol=0)
 
     # re-simulate the optimal inputs WITH the fault -> same end state as the OCP
-    f = lambda s, ud: np.array(veh.f_fault(s, ud, fault['lam'], fault['b_f'])).ravel()
+    f = lambda s, ud: np.array(veh.f_fault(s, ud, fault['lam'], fault['b_f'], fault['flow'])).ravel()
     s = s0.copy()
     for k in range(ocp.N):
         s = rk4_step_ca(f, s, Ud[k], ocp.dt)

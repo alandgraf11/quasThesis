@@ -8,6 +8,7 @@ from utils.animation import quaternion_to_rotation_matrix
 
 with open("config.yaml", "r") as f:
     config = yaml.safe_load(f)
+    config['vehicle']['mass_model'] = 'snapshot'    # stage-1 checks: constant m, J, l_v (stage 3: check_mass_dynamics.py)
 
 n_failed = 0
 
@@ -25,7 +26,8 @@ def check(name, value, expected, tol):
 
 def make_state(u, p=(0, 0, 1000), v = (0, 0, 0), q = (1, 0, 0, 0), w = (0, 0, 0)):
     # builds a state vector from position, velocity, quaternion, angular velocity, and control inputs, default upright at rest, z = 1000 m
-    return np.concatenate([p, v, q, w, u]).astype(float)
+    # m = start mass of the current vehicle (veh, set in the loop)
+    return np.concatenate([p, v, q, w, u, [veh.mass]]).astype(float)
 
 def simulate(vehicle, s0, u_dot, t_end, dt=0.01, normalize=True):
     # open loop: u_dot is kept const, RK4 steps of dt 
@@ -42,7 +44,7 @@ def simulate(vehicle, s0, u_dot, t_end, dt=0.01, normalize=True):
 
 
 # where each part sits in the state vector
-P, V, Q, W, U = slice(0, 3), slice(3, 6), slice(6, 10), slice(10, 13), slice(13, 18)
+P, V, Q, W, U, M= slice(0, 3), slice(3, 6), slice(6, 10), slice(10, 13), slice(13, 18), 18
 no_input = np.zeros(5) # u_dot = 0 -> actuators stay where they are
 
 
@@ -61,6 +63,7 @@ for snap in config['vehicle']['snapshots']:
     check("hover: position stays", S[-1, P], s0[P], tol=1e-6)
     check("hover: velocity stays 0", S[-1, V], 0, tol=1e-8)
     check("hover: no rotation", S[-1, W], 0, tol=1e-10)
+    check("snapshot model: mass stays constant", S[-1, M], veh.mass, tol=0)
 
     # ------- check 2: uneven throttle (engine 1 +5%, engine 2 -5%)
     s0 = make_state(u=[d_h + 0.05, d_h -0.05, 0, 0, 0])

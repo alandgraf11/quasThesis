@@ -1,5 +1,6 @@
 vehicle:
-  snapshot: touchdown   # which snapshot is used (stage 1: m, J, l_v constant per run)
+  snapshot: touchdown   # which snapshot is used: start mass (stage 1: also J and l_v, constant per run)
+  mass_model: table     # snapshot = stage 1 (m, J, l_v constant) | table = stage 3 (m burns down, J(m), l_v(m) from mass_table)
   snapshots:
     burn_start:
       mass: 15455        # [kg]
@@ -13,10 +14,21 @@ vehicle:
       Iy: 20965
       Iz: 16804
       l_v: 1.57
+      m_start: 7650      # table mode only: start mass of the 50 m landing [kg] = expected touchdown 7537 (LM-8) + ~30 s of hover fuel (7162 is below m_dry)
+  mass_table:         # stage 3: mass properties over the descent (sheet "Original LM - One Main Engine", J6:P13; source [3] pdf p. 693f)
+    # quas axes as in the snapshots: Ix = sheet Iyy, Iy = sheet Izz, Iz = sheet Ixx
+    mass:  [15455, 13915, 12256, 11190, 9887, 8702, 7754, 7162]               # [kg]
+    x_bar: [185.88, 187.96, 190.80, 193.50, 198.30, 204.50, 211.01, 215.96]   # CoG height X-bar [in]
+    Ix:    [35311, 33205, 30701, 28848, 26034, 22806, 19714, 17519]           # [kg m^2] (sheet Iyy)
+    Iy:    [35212, 33765, 31969, 30571, 28316, 25594, 22907, 20965]           # [kg m^2] (sheet Izz)
+    Iz:    [32397, 29501, 26384, 23837, 21929, 19701, 17919, 16804]           # [kg m^2] (sheet Ixx; 23837 at 11190 kg is off the trend)
+    l_v0:  0.81        # engine pivot below the CoG at the first row (burn start) [m]; l_v(m) follows the X-bar shift
+  m_dry: 7260         # [kg] = m_dry + m_ascent descent propellant. wrong since dry and ascent from apollo 15 -> different design 
 
 propulsion:
   T_max: 22000        # thrust per main engine [N]
   delta_min: 0.13     # minimum throttle (2.85/22)
+  Isp: 304            # specific impulse of the main engines [s] (sheet, at max thrust; used over the whole throttle range)
   rate_max:
     engine: 0.87      # max throttle change [1/s] (min -> max in about 1 s)
     rcs: 20           # [1/s] practically instant (-1 -> +1 within one OCP step)
@@ -25,6 +37,7 @@ propulsion:
   rcs:
     F: 445            # per thruster [N]
     n_per_axis: 4
+    Isp: 281          # [s] (sheet) -> RCS fuel, only computed from the solution, not in the dynamics
     lever: [1.679, 1.679, 1.562]   # x, y, z [m]
 
 simulation: 
@@ -40,7 +53,7 @@ simulation:
   u_dot: [0, 0, 0, 0, 0]
 
 fault:              # used by main_ocp.py (the OCP knows the fault)
-  kind: out        # none | weak | out | stuck | slow
+  kind: out        # none | weak | out | stuck | slow | cap 
   actuator: 0       # 0 = delta_1, 1 = delta_2, 2 = m_x, 3 = m_y, 4 = m_z
   value: null       # weak: remaining effectiveness, stuck: stuck value, slow: remaining rate fraction
 
@@ -51,14 +64,15 @@ visualization:
 ocp:
   horizon: 200        # number of time steps
   T_apollo: 208       # Apollo 11 high gate (TFI 8:26) -> touchdown (11:54) [s]
-  T_factor: 1.2       # T_max = T_factor * T_apollo
+  T_factor: 1.2       # T_max = T_factor * T_apollo; since stage 3 only a loose bound for the solver: the propellant (m >= m_dry) limits the flight time
   T_min: 1.0          # lower bound on T [s], keeps dt = T/N > 0
   w_T: 0.0            # cost weight on the mission time T (0 = T only through the cost terms)
+  w_m: 0.1            # cost weight on the main-engine propellant used [1/kg] (stage 3d). >= ~0.3 gives the fuel-optimal landing (touches down at the v_z limit); >= 10 makes the OCP use the (uncounted) RCS instead. PLACEHOLDER
   max_iter: 500       # IPOPT iteration cap (both solvers); iterations, not CPU time -> reproducible. PLACEHOLDER: decides how long an unrecoverable run costs
 
-  # state weights, 18 values: p (3), v (3), q (4), w (3), u (5)
+  # state weights, 19 values: p (3), v (3), q (4), w (3), u (5), m (1)
   # write small numbers as 1.0e-3, not 1e-3 (PyYAML reads 1e-3 as text)
-  Q: [0.1, 0.1, 0.1,  1.0, 1.0, 1.0,  100.0, 100.0, 100.0, 100.0,  100.0, 100.0, 100.0,  0.0, 0.0, 0.0, 0.0, 0.0]
+  Q: [0.1, 0.1, 0.1,  1.0, 1.0, 1.0,  100.0, 100.0, 100.0, 100.0,  100.0, 100.0, 100.0,  0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
   # input weights, 5 values: u_dot = (delta_1, delta_2, m_x, m_y, m_z) rates
   R: [1.0, 1.0, 1.0, 1.0, 1.0]
   

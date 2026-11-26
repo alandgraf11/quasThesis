@@ -3,3 +3,5 @@ casadi
 matplotlib
 PyYAML
 scipy
+openpyxl
+pandas

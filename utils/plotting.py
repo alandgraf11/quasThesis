@@ -5,16 +5,16 @@ from utils.quaternion import q_to_euler
 
 def plot_results(time, states, controls, vehicle, s_goal=None, title=None, fault=None):
     """
-    Plot OCP or simulation results (state layout: p, v, q, w, u -> 18 states).
+    Plot OCP or simulation results (state layout: p, v, q, w, u, m -> 19 states).
 
     OCP:
         time     : (N+1,)
-        states   : (N+1, 18)
+        states   : (N+1, 19)
         controls : (N, 5)      u_dot at every OCP step
 
     Simulation:
         time     : (N,)
-        states   : (N, 18, 1) or (N, 18)
+        states   : (N, 19, 1) or (N, 19)
         controls : (5,)        constant u_dot
 
     vehicle:
@@ -70,12 +70,11 @@ def plot_results(time, states, controls, vehicle, s_goal=None, title=None, fault
     d = unpack(states)
     u = states[:, 13:13 + n_u]                      # actuators: delta_1, delta_2, m_x, m_y, m_z
 
-    # forces and moments from the actuators: tau = B (lam u) + b_f (body frame)
-    B = np.array(vehicle.B)
-    if fault is None:
-        tau = u @ B.T                               # (N, 6), no fault
-    else:
-        tau = (u * fault['lam']) @ B.T + fault['b_f']
+    # forces and moments from the actuators: tau = B(m) (lam u) + b_f (body frame), from the model itself
+    lam = np.ones(n_u) if fault is None else fault['lam']
+    b_f = np.zeros(6) if fault is None else fault['b_f']
+    tau = np.array([np.array(vehicle.tau_fault(s, lam, b_f)).ravel() for s in states])   # (N, 6)
+    
     F_body = tau[:, 0:3] / 1e3                      # kN
     M_body = tau[:, 3:6] / 1e3                      # kNm
 
@@ -145,6 +144,10 @@ def plot_results(time, states, controls, vehicle, s_goal=None, title=None, fault
                     label=f"{name.split()[0]} command")
     limits(ax, vehicle.u_lb[0], vehicle.u_ub[0])
     format_axis(ax, "Engine throttle (produced)", "Throttle [-]")
+    if vehicle.mass_model == 'table':                    # stage 3: mass on a second axis
+        ax2 = ax.twinx()
+        ax2.plot(time, states[:, vehicle.i_m], color="gray", label="mass")
+        ax2.set_ylabel("Mass [kg] (gray)")
 
     ax = axs[1, 2]
     for i in range(3):

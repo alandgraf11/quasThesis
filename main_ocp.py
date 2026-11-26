@@ -46,6 +46,7 @@ if __name__ == '__main__':
             "The plots show IPOPT's last iterate, which does not satisfy the dynamics.")
 
     print(f"max constraint violation: {viol:.3g}")
+    print(f"fuel: main engines {info['fuel']:.1f} kg (m_N = {info['m_N']:.1f} kg), RCS {info['rcs_fuel']:.2f} kg")
     print(f"|q| check: max offset {info['q_norm_max_err']:.1e}, "
           f"{info['q_norm_n_off']} of {ocp.N + 1} nodes above {config['ocp']['q_norm_tol']:.0e}")
 

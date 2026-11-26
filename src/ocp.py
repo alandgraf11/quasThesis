@@ -17,6 +17,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         T_max = self.config['ocp']['T_factor'] * self.config['ocp']['T_apollo'] # max mission time based on apollo 
         T_min = self.config['ocp']['T_min'] # min mission time
         w_T = self.config['ocp']['w_T'] # cost weight on mission time
+        w_m = self.config['ocp']['w_m'] # cost weight on the main-engine propellant used [1/kg]
         Q = ca.DM(np.diag(self.config['ocp']['Q']))   # state cost weights
         R = ca.DM(np.diag(self.config['ocp']['R']))   # control cost weights
         sink = self.config['ocp']['sink_rate']        # sink-rate limit (Apollo abort line)
@@ -35,9 +36,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         lam = ca.SX.sym('lam', n_controls)
         b_f = ca.SX.sym('b_f', 6)
         T = ca.SX.sym('T', N)
+        flow = ca.SX.sym('flow', 3)  # fuel flow of the engines (stage 3), also a parameter
         h = ca.SX.sym('h') # step size as an input of F
-        f_fault = lambda x, u: self.vehicle.f_fault(x, u, lam, b_f)
-        F = ca.Function('F', [s, ctrl, lam, b_f, h], [rk4_step_ca(f_fault, s, ctrl, h)])
+        f_fault = lambda x, u: self.vehicle.f_fault(x, u, lam, b_f, flow)
+        F = ca.Function('F', [s, ctrl, lam, b_f, flow, h], [rk4_step_ca(f_fault, s, ctrl, h)])
 
         # defining the cost (least squares)
         S = ca.SX.sym('S', n_states, N+1)
@@ -52,6 +54,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         e_N = S[:, N] - S_goal[:, N]
         cost += ca.mtimes([e_N.T, Q, e_N])
         cost += w_T * T[0]  
+        i_m = self.vehicle.i_m
+        cost += w_m * (S[i_m, 0] - S[i_m, N])    # propellant used (0 with mass_model 'snapshot')
 
         # enforce the dynamics through constrains -> lbg and ubg
         g = []
@@ -61,7 +65,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # redundant with the dynamics -> rank-deficient Jacobian, IPOPT stalled (found 26 Nov).
         # extract_sol checks |q| after every solve instead (q_norm_max_err, q_norm_n_off)
         for ii in range(N):
-            dyn_constraint = S[:, ii+1] - F(S[:, ii], U[:, ii], lam, b_f, T[ii] / N)
+            dyn_constraint = S[:, ii+1] - F(S[:, ii], U[:, ii], lam, b_f, flow, T[ii] / N)
             g.append(dyn_constraint)
 
             if ii < N -1:
@@ -92,8 +96,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         s_lb = np.full(n_states, -np.inf)
         s_ub = np.full(n_states, np.inf)
         s_lb[2] = 0.0                      # ground: z >= 0
-        s_lb[13:] = self.vehicle.u_lb      # actuators stay inside U
-        s_ub[13:] = self.vehicle.u_ub
+        s_lb[self.vehicle.i_u] = self.vehicle.u_lb      # actuators stay inside U
+        s_ub[self.vehicle.i_u] = self.vehicle.u_ub
+        if self.vehicle.mass_model == 'table':
+            s_lb[self.vehicle.i_m] = self.vehicle.m_dry   # can't burn more descent propellant than the tanks hold
         u_lb = -self.vehicle.u_dot_max     # rate limits on the input u_dot
         u_ub = self.vehicle.u_dot_max       
         lbx = np.concatenate([np.tile(s_lb, N+1), np.tile(u_lb, N), np.full(N, T_min)])
@@ -120,7 +126,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # vector of parameters
         # benefit of specifying them as parameters: solver does not need to be
         # instantiated every time that new parameters are specified
-        p = ca.vertcat(s0, ca.vec(S_goal), lam, b_f)
+        p = ca.vertcat(s0, ca.vec(S_goal), lam, b_f, flow)
 
         # setting up the nlp
         nlp = {'x': x,          # decision variables
@@ -174,7 +180,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         if fault is None:
             fault = make_fault(self.vehicle)            # nominal
 
-        # rate limits of this fault (a slow actuator only changes these bounds)
+                # rate limits of this fault (a slow actuator only changes these bounds)
         n_S = self.n_states * (self.N + 1)
         lbx = self.lbx.copy()
         ubx = self.ubx.copy()
@@ -183,13 +189,13 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         ubx[n_S:n_S + n_U] = np.tile(fault['u_dot_max'], self.N)
 
         # actuator bounds of this fault (a cap or a raised throttle floor) on every node
-        lbx[:n_S].reshape(self.N + 1, self.n_states)[:, 13:] = fault['u_lb']
-        ubx[:n_S].reshape(self.N + 1, self.n_states)[:, 13:] = fault['u_ub']
+        lbx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = fault['u_lb']
+        ubx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = fault['u_ub']
 
         # the fault acts at once: actuators outside the new bounds jump onto them
         s0 = s0.copy()
-        s0[13:] = np.clip(s0[13:], fault['u_lb'], fault['u_ub'])
-        p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f']])
+        s0[self.vehicle.i_u] = np.clip(s0[self.vehicle.i_u], fault['u_lb'], fault['u_ub'])
+        p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f'], fault['flow']])
 
         if warm is not None:
             # warm start: everything from the earlier solution, solved by the warm-start solver
@@ -231,6 +237,13 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             'cost': float(sol['f']),
             'T': T_opt,
         }
+
+        # fuel: main engines from the mass state; RCS not in the dynamics -> computed from the solution
+        m = S_opt[:, self.vehicle.i_m]
+        info['fuel'] = m[0] - m[-1]                          # main-engine propellant used [kg]
+        info['m_N'] = m[-1]                                  # mass at touchdown [kg]
+        rcs = np.abs(S_opt[:, self.vehicle.i_u][:, 2:])      # |m_x|, |m_y|, |m_z| on the nodes
+        info['rcs_fuel'] = self.vehicle.rcs_mdot_max * self.dt * (rcs.sum() - 0.5 * (rcs[0].sum() + rcs[-1].sum()))   # trapezoid rule [kg]
 
         # check only (no constraint): how far |q| is from 1 on the nodes
         q_err = np.abs(np.linalg.norm(S_opt[:, 6:10], axis=1) - 1)
