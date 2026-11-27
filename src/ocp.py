@@ -18,8 +18,15 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         T_min = self.config['ocp']['T_min'] # min mission time
         w_T = self.config['ocp']['w_T'] # cost weight on mission time
         w_m = self.config['ocp']['w_m'] # cost weight on the main-engine propellant used [1/kg]
-        Q = ca.DM(np.diag(self.config['ocp']['Q']))   # state cost weights
-        R = ca.DM(np.diag(self.config['ocp']['R']))   # control cost weights
+        # cost weights (Bryson's rule): relative weight from config / scale^2, so each term is about 1
+        # when its error is at its scale. Without it the 8 km position error from high gate dwarfed all
+        # other terms and IPOPT never converged (27 Nov)
+        sc = self.config['ocp']['scales']
+        s_q = np.sin(np.deg2rad(sc['tilt_deg']) / 2)          # quaternion error at the tilt scale
+        x_scale = np.concatenate([np.full(3, sc['p']), np.full(3, sc['v']), np.full(4, s_q),
+                                  np.full(3, sc['w']), np.ones(self.vehicle.n_u + 1)])   # u and m: weight 0 -> scale 1
+        Q = ca.DM(np.diag(np.array(self.config['ocp']['Q']) / x_scale**2))                # state cost weights
+        R = ca.DM(np.diag(np.array(self.config['ocp']['R']) / self.vehicle.u_dot_max**2))  # control cost weights (rates scaled by their limits)        
         sink = self.config['ocp']['sink_rate']        # sink-rate limit (Apollo abort line)
         land = self.config['ocp']['landing']          # touchdown tolerances 
         Q_pN = self.config['ocp']['Q_pN']             # weight on the final distance from the target
@@ -75,10 +82,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         g_eq = ca.vertcat(*g)
 
         # landing tolerance set (stage 1d-0): two inequalities on the last node
-        #   distance from the target: d2_N <= r^2
+        #   distance from the target: d2_N = d^2 / r^2 <= 1   (scaled by r^2, so the row is about 1 and not 2500 m^2)
         #   tilt: q_x^2 + q_y^2 <= sin^2(tilt_max / 2)   (cos(tilt) = 1 - 2 (q_x^2 + q_y^2); yaw stays free)
-        d2_N = (S[0, N] - S_goal[0, N])**2 + (S[1, N] - S_goal[1, N])**2   # squared distance from the target
-        cost += Q_pN * d2_N                             # incentive to land at the centre
+        d2_N = ((S[0, N] - S_goal[0, N])**2 + (S[1, N] - S_goal[1, N])**2) / land['r']**2   # squared distance / r^2: 1 at the landing radius
+        cost += Q_pN * d2_N                             # incentive to land at the centre (Q_pN at the radius edge)                           # incentive to land at the centre
         tilt_max = np.deg2rad(land['tilt_max_deg'])
         g_land = ca.vertcat(d2_N, S[7, N]**2 + S[8, N]**2)
 
@@ -90,7 +97,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
 
         g = ca.vertcat(g_eq, g_land, g_sink)
         lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td'])])
-        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [land['r']**2, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf)])
+        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [1.0, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf)])
 
         # constraints on decision variables (states and controls) -> lbx and ubx
         s_lb = np.full(n_states, -np.inf)
@@ -166,7 +173,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         self.lbg = lbg
         self.ubg = ubg
 
-    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None): # solving the OCP
+    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None, margin=0.0): # solving the OCP
         # faul: dict from src.faults.make_fault; None -> nominal
         # this function is vibe coded; don't worry too much about it, it's mostly ensuring that arrays have the right dimension
         # warm: solution of an earlier solve (e.g. the nominal case) -> warm start with its
@@ -188,13 +195,23 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         lbx[n_S:n_S + n_U] = np.tile(-fault['u_dot_max'], self.N)
         ubx[n_S:n_S + n_U] = np.tile(fault['u_dot_max'], self.N)
 
-        # actuator bounds of this fault (a cap or a raised throttle floor) on every node
-        lbx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = fault['u_lb']
-        ubx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = fault['u_ub']
+        # margin alpha (step 7): the solution may only use the share 1 - margin of each actuator's range
+        # (throttle upper bound and both RCS bounds shrink towards 0; the throttle floor delta_min stays),
+        # so a recovery keeps the rest. Used for the nominal; 0 = full box (recovery OCPs)
+        u_lb = fault['u_lb'].copy()
+        u_ub = fault['u_ub'] * (1 - margin)
+        u_lb[u_lb < 0] *= (1 - margin)
+        if np.any(u_ub < u_lb):
+            raise ValueError(f"margin {margin} leaves no actuator range: u_ub {u_ub} < u_lb {u_lb}")
+
+        # actuator bounds of this fault (a cap or a raised throttle floor) and margin on every node
+        lbx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = u_lb
+        ubx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = u_ub
 
         # the fault acts at once: actuators outside the new bounds jump onto them
         s0 = s0.copy()
-        s0[self.vehicle.i_u] = np.clip(s0[self.vehicle.i_u], fault['u_lb'], fault['u_ub'])
+        s0[self.vehicle.i_u] = np.clip(s0[self.vehicle.i_u], u_lb, u_ub)
+
         p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f'], fault['flow']])
 
         if warm is not None:

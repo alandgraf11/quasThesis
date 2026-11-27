@@ -50,11 +50,13 @@ class Vehicle():
 
         self.ca_model(prop)
 
-    def hover_throttle(self):
-        # equal throttle for both engines to hover at the start mass (no RCS)
+    def hover_throttle(self, m=None):
+        # equal throttle for both engines to hover at mass m (default: the start mass; no RCS)
+        if m is None:
+            m = self.mass
         F_z_both = float(self.B[2,0] + self.B[2,1]) # total thrust in body z direction
-        return self.mass * self.g / F_z_both  # throttle to hover (0..1)
-
+        return m * self.g / F_z_both  # throttle to hover (0..1)
+    
     def make_state(self, rigid, u=None, m=None):
         # builds the full 19-state vector from the 12 rigid-body values in config.yaml:
         # rigid = [x, y, z, vx, vy, vz, phi, theta, psi (deg), wx, wy, wz]
@@ -62,11 +64,11 @@ class Vehicle():
         # m = mass; default: start mass of the snapshot
         rigid = np.asarray(rigid, dtype=float)
         q = euler_to_q(np.deg2rad(rigid[6:9]))      # euler angles -> quaternion
-        if u is None:
-            d_h = self.hover_throttle()
-            u = [d_h, d_h, 0, 0, 0]
         if m is None:
             m = self.mass
+        if u is None:
+            d_h = self.hover_throttle(m)     # hover at the state's own mass
+            u = [d_h, d_h, 0, 0, 0]
         return np.concatenate([rigid[0:6], q, rigid[9:12], u, [m]])
 
     def ca_model(self, prop):

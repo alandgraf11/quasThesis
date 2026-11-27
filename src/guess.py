@@ -1,0 +1,73 @@
+import numpy as np
+from scipy.interpolate import CubicHermiteSpline
+
+
+def apollo_gate_guess(vehicle, s0, gates, N):
+    # initial guess for the high-gate OCP (27 Nov): x(t), z(t) as cubic Hermite splines from s0 through
+    # the later Apollo 11 gates (low gate, touchdown); every node gets its own guess instead of s0 everywhere.
+    # Only an interpolation for IPOPT's start point -> it does not have to be dynamically exact.
+    # gates: config simulation: high_gate: gates (lists t, x, vx, z, vz; t from high gate)
+    # returns x_init = [S (N+1 nodes), u_dot (N steps), T (N copies)] as OCP_tracking.solve expects it
+    t_g = np.concatenate([[0.0], gates['t']])
+    X = CubicHermiteSpline(t_g, np.concatenate([[s0[0]], gates['x']]), np.concatenate([[s0[3]], gates['vx']]))
+    Z = CubicHermiteSpline(t_g, np.concatenate([[s0[2]], gates['z']]), np.concatenate([[s0[5]], gates['vz']]))
+    T = t_g[-1]                                    # guess for the flight time = time of the last gate
+    t = np.linspace(0, T, N + 1)
+    dt = t[1] - t[0]
+    ax, az = X(t, 2), Z(t, 2)                      # acceleration the path needs
+
+    # attitude: thrust axis (body z, both engines equal) along the needed acceleration + gravity,
+    # pure pitch about y: body z = (sin th, 0, cos th)
+    g = vehicle.g
+    th = np.arctan2(ax, az + g)
+    th_dot = np.gradient(th, t)
+    th_ddot = np.gradient(th_dot, t)
+
+    # throttle for the needed thrust; mass by integrating the fuel flow of that throttle (both engines)
+    F_both = float(vehicle.B[2, 0] + vehicle.B[2, 1])     # total thrust at delta = 1 on both engines [N]
+    m = np.empty(N + 1)
+    m[0] = s0[vehicle.i_m]
+    delta = np.empty(N + 1)
+    for k in range(N + 1):
+        delta[k] = np.clip(m[k] * np.hypot(ax[k], az[k] + g) / F_both, vehicle.u_lb[0], 1.0)
+        if k < N:
+            m[k + 1] = m[k] - 2 * vehicle.mdot_max * delta[k] * dt
+
+    # pitch RCS for the pitch acceleration: J_y th_ddot = M_y = B[4, 3] * m_y
+    J_y = np.array([vehicle.mp.J_diag(mk)[1] for mk in m])
+    m_y = np.clip(J_y * th_ddot / float(vehicle.B[4, 3]), -1, 1)
+
+    S = np.zeros((N + 1, vehicle.n_states))
+    S[:, 0], S[:, 2] = X(t), Z(t)
+    S[:, 3], S[:, 5] = X(t, 1), Z(t, 1)
+    S[:, 6], S[:, 8] = np.cos(th / 2), np.sin(th / 2)      # quaternion of a pure pitch
+    S[:, 11] = th_dot                                       # w_y (body y = world y for pure pitch)
+    S[:, 13], S[:, 14] = delta, delta
+    S[:, 16] = m_y
+    S[:, vehicle.i_m] = m
+
+    # u_dot from the actuator path, inside the rate limits
+    U = np.clip(np.diff(S[:, vehicle.i_u], axis=0) / dt, -vehicle.u_dot_max, vehicle.u_dot_max)
+
+    S[0] = s0                                               # first node = the real start state
+    return np.concatenate([S.ravel(), U.ravel(), np.full(N, T)])
+
+
+
+def fault_tail_guess(S_nom, U_nom, T_nom, k_f):
+    # initial guess for a fault at node k_f of the nominal (27 Nov): the nominal tail (nodes k_f ... N)
+    # resampled onto the full recovery grid (N + 1 nodes, same normalised time), T = remaining nominal time.
+    # The recovery OCP starts at S_nom[k_f]; it is solved cold (primal guess only, no multipliers)
+    N = U_nom.shape[0]
+    if not 0 <= k_f < N:
+        raise ValueError(f"fault node k_f = {k_f} must lie in 0 ... {N - 1}")
+    tau_new = np.linspace(0, 1, N + 1)
+    tau_tail = np.linspace(0, 1, N - k_f + 1)
+    S = np.column_stack([np.interp(tau_new, tau_tail, S_nom[k_f:, j]) for j in range(S_nom.shape[1])])
+    S[:, 6:10] /= np.linalg.norm(S[:, 6:10], axis=1, keepdims=True)   # interpolated quaternions back to |q| = 1
+    tau_u_new = np.linspace(0, 1, N)
+    tau_u_tail = np.linspace(0, 1, N - k_f)
+    U = np.column_stack([np.interp(tau_u_new, tau_u_tail, U_nom[k_f:, j]) for j in range(U_nom.shape[1])])
+    T_rem = T_nom * (N - k_f) / N
+    s0_f = S_nom[k_f].copy()
+    return s0_f, np.concatenate([S.ravel(), U.ravel(), np.full(N, T_rem)])

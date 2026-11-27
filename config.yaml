@@ -49,13 +49,24 @@ simulation:
   # the actuators u are added in the code: both engines at hover throttle, thrusters off
   initial_state: [0, 0, 50,  0, 0, 0,  0, 0, 0,  0, 0, 0]   # start (main_sim.py, main_ocp.py)
   target_state:  [0, 0, 0,   0, 0, 0,  0, 0, 0,  0, 0, 0]   # goal (main_ocp.py)
+  scenario: high_gate   # main_ocp.py: land50 = initial_state above | high_gate = Apollo 11 high gate below
+  high_gate:         # Apollo 11 high gate (Bennett 1970, TM X-58040, Table I: TFI 8:26)
+    initial_state: [-8300, 0, 2291,  154.2, 0, -44.2,  0, -45.9, 0,  0, 0, 0]
+    m_start: 8925    # [kg] PLACEHOLDER: own rocket-equation estimate, not sourced
+    gates:           # later Apollo 11 gates, only for the initial guess (start = initial_state); Bennett 1970 Table I
+      t:  [100, 208]       # [s] from high gate: low gate 10:06, touchdown 11:54
+      x:  [-1118, 0]       # [m] low gate not in Table I: distance flown LG -> TD at a linearly falling v_x
+      vx: [20.7, 0]        # [m/s] surface-relative
+      z:  [156, 0]         # [m]
+      vz: [-4.9, -0.9]     # [m/s]
   # main_sim.py only: constant input u_dot = rates of [delta_1, delta_2, m_x, m_y, m_z] [1/s]
   u_dot: [0, 0, 0, 0, 0]
 
 fault:              # used by main_ocp.py (the OCP knows the fault)
-  kind: out        # none | weak | out | stuck | slow | cap 
+  kind: none        # none | weak | out | stuck | slow | cap 
   actuator: 0       # 0 = delta_1, 1 = delta_2, 2 = m_x, 3 = m_y, 4 = m_z
-  value: null       # weak: remaining effectiveness, stuck: stuck value, slow: remaining rate fraction
+  value: 0.8       # weak: remaining effectiveness, stuck: stuck value, slow: remaining rate fraction
+  t_frac: 0.0       # fault time as a fraction of the nominal flight time (0 = at the start; < 1)
 
 visualization:
   plot: true         # Whether to plot states over time
@@ -68,17 +79,23 @@ ocp:
   T_min: 1.0          # lower bound on T [s], keeps dt = T/N > 0
   w_T: 0.0            # cost weight on the mission time T (0 = T only through the cost terms)
   w_m: 0.1            # cost weight on the main-engine propellant used [1/kg] (stage 3d). >= ~0.3 gives the fuel-optimal landing (touches down at the v_z limit); >= 10 makes the OCP use the (uncounted) RCS instead. PLACEHOLDER
-  max_iter: 500       # IPOPT iteration cap (both solvers); iterations, not CPU time -> reproducible. PLACEHOLDER: decides how long an unrecoverable run costs
+  max_iter: 3000      # IPOPT iteration cap (both solvers); iterations, not CPU time -> reproducible. 3000 = standard from 27 Nov (high gate solves in ~190 it; 500 was too tight). PLACEHOLDER: decides how long an unrecoverable run costs
+  alpha: 0.3          # nominal margin: the nominal OCP may only use the share 1 - alpha of each actuator's range (throttle max, RCS +-); recoveries get the full box. Value open (study later)
 
   # state weights, 19 values: p (3), v (3), q (4), w (3), u (5), m (1)
   # write small numbers as 1.0e-3, not 1e-3 (PyYAML reads 1e-3 as text)
-  Q: [0.1, 0.1, 0.1,  1.0, 1.0, 1.0,  100.0, 100.0, 100.0, 100.0,  100.0, 100.0, 100.0,  0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-  # input weights, 5 values: u_dot = (delta_1, delta_2, m_x, m_y, m_z) rates
+  # RELATIVE weights (1 = normal): the OCP divides each by its scale^2 (Bryson's rule, see scales)
+  Q: [0.1, 0.1, 0.1,  1.0, 1.0, 1.0,  1.0, 1.0, 1.0, 1.0,  1.0, 1.0, 1.0,  0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+  # input weights, 5 values: u_dot = (delta_1, delta_2, m_x, m_y, m_z) rates, relative; scaled by the rate limits u_dot_max^2
   R: [1.0, 1.0, 1.0, 1.0, 1.0]
+  scales:             # error at which a cost term is about 1: Q_ii = Q_i / scale_i^2
+    p: 2291.0         # position [m] = Apollo 11 high-gate altitude
+    v: 160.4          # velocity [m/s] = speed at high gate |(154.2, -44.2)|
+    tilt_deg: 45.0    # attitude: quaternion error scale = sin(tilt / 2)  PLACEHOLDER
+    w: 0.05           # angular rate [rad/s]  PLACEHOLDER
   
   q_norm_tol: 1.0e-6  # check only: nodes with | |q| - 1 | above this are counted (no constraint in the OCP)
-  Q_pN: 10.0          # cost weight on the final distance from the target (x, y)  PLACEHOLDER
-
+  Q_pN: 10.0          # cost at touchdown on the landing radius edge (term Q_pN * d^2 / r^2)  PLACEHOLDER
   landing:            # touchdown tolerance set (stage 1d-0), hard constraints on the last OCP node
       # PLACEHOLDERS (rough values) except v_z_max -> replace once the success criteria are fixed
     r: 50.0            # landing radius around the target [m]
