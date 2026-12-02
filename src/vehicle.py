@@ -91,7 +91,12 @@ class Vehicle():
 
         # ----------- mass properties -----------
         if self.mass_model == 'table':
-            B = build_B(prop, self.mp.l_v(m))          # engine lever follows the CoG
+            l_v = self.mp.l_v(m)
+            B = build_B(prop, l_v)                     # engine lever follows the CoG
+            # stuck actuator (2 Dec): b_f is built once at the snapshot lever arm self.l_v. Its force acts in the
+            # engine plane, which moves against the CoG with l_v(m) -> moment correction (l_v - l_v,snap) (F_y, -F_x, 0)
+            # (from M = r x F with r_z = -l_v). A stuck RCS axis has no force -> no correction
+            b_m = b_f + (l_v - self.l_v) * ca.vertcat(0, 0, 0, b_f[1], -b_f[0], 0)
             J_diag = ca.vertcat(*self.mp.J_diag(m))
             m_dot = -self.mdot_max * (flow[0] * u[0] + flow[1] * u[1] + flow[2])
             # RCS propellant is not counted (separate tank, computed afterwards from the solution)
@@ -99,11 +104,12 @@ class Vehicle():
             B = ca.DM(self.B)                          # stage 1: everything at the snapshot
             J_diag = ca.DM(np.diag(self.J))
             m_dot = ca.SX(0)
+            b_m = b_f                                  # snapshot: b_f is already at the right lever arm
 
         # ----------- forces and moments -----------
-        tau = B @ (lam * u) + b_f     # tau = B Lambda_f u + b_f, in body frame
-        F_body = tau[0:3]  # force in body frame
-        M_body = tau[3:6]  # moment in body frame
+        tau = B @ (lam * u) + b_m       # tau = B Lambda_f u + b_f (b_f moved to the current CoG), in body frame
+        F_body = tau[0:3]               # force in body frame
+        M_body = tau[3:6]               # moment in body frame
 
         # rotation matrix body -> world frame
         qw, qx, qy, qz = q[0], q[1], q[2], q[3]

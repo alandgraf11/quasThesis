@@ -71,7 +71,7 @@ class PostCheck():
         nodes = np.array(X_nodes).T
         fine = np.vstack([S[0], np.array(X_fine).T])
         t_fine = np.linspace(0, T, N * self.M + 1)
-        if fine[-1, 2] > 0:
+        if fine[-1, 2] > self.pc['z_tol']:            # within z_tol of the ground at T: no fly-on (counts as touchdown at T)
             h_fly = self.pc['fly_on_max'] / self.n_fly
             _, X_fly = self._fly(fine[-1], h_fly, fault['lam'], fault['b_f'], fault['flow'])
             X_fly = np.array(X_fly).T
@@ -104,6 +104,14 @@ class PostCheck():
             td = fine[k - 1] + a * (fine[k] - fine[k - 1])
             t_td = t_fine[k - 1] + a * (t_fine[k] - t_fine[k - 1])
             flight = fine[:k]                          # replay up to touchdown (for the path checks)
+        elif z_end <= self.pc['z_tol']:
+            # 2 Dec: the replay ends just above the ground at T (within z_tol) -> touchdown at T. Without this an OCP
+            # that touches down at v_z = 0 while still braking (T/W > 1) failed on 0.8 mm of integration noise:
+            # the frozen-actuator fly-on climbed away (delta_1 stuck 0.4 at 50 %)
+            touched = True
+            td = fine[-1]
+            t_td = T
+            flight = fine
         else:
             td = fine[-1]
             t_td = np.nan
