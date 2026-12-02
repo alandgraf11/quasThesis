@@ -2,12 +2,17 @@ import itertools
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
 
-def acs_corners(vehicle, fault, which=(0,1,2,3,4)):
-    # corners of the ACS: every corner of the box U, mapped through tau = B (lam * u) + b_f
+def acs_corners(vehicle, fault, which=(0,1,2,3,4), m=None):
+    # corners of the ACS at vehicle mass m: every corner of the box U, mapped through the model's own
+    #   tau = B(m) (lam * u) + b_f(m)   (vehicle.tau_fault)
+    #   2 Dec: with mass_model 'table' the engine lever arm l_v(m) and a stuck engine's moment follow the CoG,
+    #   exactly as in the dynamics (was: snapshot B); with 'snapshot' B is constant and m changes nothing
     #   which: indices of the actuators that move between their bounds,
     #          all others are set to 0 (= they add nothing), e.g. which=(0, 1) -> engines only
+    #   m: vehicle mass [kg]; default = start mass of the vehicle
     # returns u (K x 5) and tau (K x 6), K = 2^len(which)
-    B = np.array(vehicle.B)
+    if m is None:
+        m = vehicle.mass
     u_list = []
     for combo in itertools.product([0, 1], repeat=len(which)): # all lower/upper combinations
         u = np.zeros(vehicle.n_u)
@@ -15,7 +20,8 @@ def acs_corners(vehicle, fault, which=(0,1,2,3,4)):
             u[i] = fault['u_ub'][i] if combo[k] == 1 else fault['u_lb'][i]   # bounds of this fault
         u_list.append(u)
     u = np.array(u_list)
-    tau = (u * fault['lam']) @ B.T + fault['b_f']                  # one row per corner
+    tau = np.array([np.array(vehicle.tau_fault(vehicle.make_state(np.zeros(12), u=uk, m=m),
+                                               fault['lam'], fault['b_f'])).ravel() for uk in u])   # one row per corner
     return u, tau
 
 def hull_2d(points):

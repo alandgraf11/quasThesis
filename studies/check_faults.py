@@ -61,16 +61,16 @@ check("engine 1 weak (0.8): contribution x 0.8",  part_weak, 0.8 * part_nom, tol
 # --- check 3b: weak engine keeps the thrust floor; same thrust range as a cap ---
 cap1 = make_fault(veh, 'cap', 0, 0.8)
 check("engine 1 weak (0.8): command floor = delta_min / 0.8", weak1['u_lb'][0], veh.u_lb[0] / 0.8, tol=1e-12)
-_, tau_weak = acs_corners(veh, weak1, which=(0,))
-_, tau_cap = acs_corners(veh, cap1, which=(0,))
+_, tau_weak = acs_corners(veh_a, weak1, which=(0,))     # part A: snapshot vehicle (constant B), see top
+_, tau_cap = acs_corners(veh_a, cap1, which=(0,))
 check("engine 1 weak (0.8) and cap (0.8): same thrust range", tau_weak, tau_cap, tol=1e-9)
 
 
 # --- check 4: stuck engine = out + constant shift --------------------------
 stuck2 = make_fault(veh, 'stuck', 1, 0.3)
 out2 = make_fault(veh, 'out', 1)
-u_a, tau_stuck = acs_corners(veh, stuck2)
-u_b, tau_out = acs_corners(veh, out2)
+u_a, tau_stuck = acs_corners(veh_a, stuck2)
+u_b, tau_out = acs_corners(veh_a, out2)
 check("ACS has 2^5 = 32 corners",len(tau_stuck), 32,tol=0)
 check("engine 2 stuck: ACS = ACS(out) + 0.3 b_2", tau_stuck, tau_out + 0.3 * B[:, 1], tol=1e-9)
 u_other = u_test.copy()
@@ -85,7 +85,7 @@ check("engine 1 slow (0.3): B unchanged",         slow1['lam'], 1, tol=0)
 
 
 # --- check 6: engine part of the ACS is a flat parallelogram --------------
-u_e, tau_e = acs_corners(veh, nominal, which=(0, 1))     # 4 corners, thrusters at 0
+u_e, tau_e = acs_corners(veh_a, nominal, which=(0, 1))   # 4 corners, thrusters at 0
 P = tau_e[:, [1, 2, 3]]                                  # (F_y, F_z, M_x)
 check("engines only: F_x, M_y, M_z are zero", tau_e[:, [0, 4, 5]], 0, tol=1e-9)
 check("engines only: flat (rank 2 in F_y, F_z, M_x)", np.linalg.matrix_rank(P - P[0], tol=1e-6), 2, tol=0)
