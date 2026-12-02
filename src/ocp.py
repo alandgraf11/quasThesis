@@ -253,6 +253,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         sol = solver(p=p, lbx=lbx, ubx=ubx,             # solving the OCP with the provided start and parameters
                      lbg=self.lbg, ubg=self.ubg, **start)
         self.last_solver = solver                        # extract_sol reads the stats of this one
+        self.last_fault = fault                          # extract_sol needs it for the RCS fuel of a faulted axis
 
         self.t_solve = time.perf_counter() - t0
         return sol
@@ -286,6 +287,11 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         info['fuel'] = m[0] - m[-1]                          # main-engine propellant used [kg]
         info['m_N'] = m[-1]                                  # mass at touchdown [kg]
         rcs = np.abs(S_opt[:, self.vehicle.i_u][:, 2:])      # |m_x|, |m_y|, |m_z| on the nodes
+        # faulted RCS axis (2 Dec): its state is only a command without effect (lam = 0), so it says nothing
+        # about what the thrusters burn. Stuck: they keep firing at the stuck value; out: they burn nothing
+        f = self.last_fault
+        if f['actuator'] >= 2 and f['kind'] in ('stuck', 'out'):
+            rcs[:, f['actuator'] - 2] = abs(f['value']) if f['kind'] == 'stuck' else 0.0
         info['rcs_fuel'] = self.vehicle.rcs_mdot_max * self.dt * (rcs.sum() - 0.5 * (rcs[0].sum() + rcs[-1].sum()))   # trapezoid rule [kg]
 
         # check only (no constraint): how far |q| is from 1 on the nodes
