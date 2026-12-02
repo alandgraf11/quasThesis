@@ -54,20 +54,13 @@ def apollo_gate_guess(vehicle, s0, gates, N):
 
 
 
-def fault_tail_guess(S_nom, U_nom, T_nom, k_f):
-    # initial guess for a fault at node k_f of the nominal (27 Nov): the nominal tail (nodes k_f ... N)
-    # resampled onto the full recovery grid (N + 1 nodes, same normalised time), T = remaining nominal time.
-    # The recovery OCP starts at S_nom[k_f]; it is solved cold (primal guess only, no multipliers)
-    N = U_nom.shape[0]
-    if not 0 <= k_f < N:
-        raise ValueError(f"fault node k_f = {k_f} must lie in 0 ... {N - 1}")
-    tau_new = np.linspace(0, 1, N + 1)
-    tau_tail = np.linspace(0, 1, N - k_f + 1)
-    S = np.column_stack([np.interp(tau_new, tau_tail, S_nom[k_f:, j]) for j in range(S_nom.shape[1])])
-    S[:, 6:10] /= np.linalg.norm(S[:, 6:10], axis=1, keepdims=True)   # interpolated quaternions back to |q| = 1
-    tau_u_new = np.linspace(0, 1, N)
-    tau_u_tail = np.linspace(0, 1, N - k_f)
-    U = np.column_stack([np.interp(tau_u_new, tau_u_tail, U_nom[k_f:, j]) for j in range(U_nom.shape[1])])
-    T_rem = T_nom * (N - k_f) / N
-    s0_f = S_nom[k_f].copy()
-    return s0_f, np.concatenate([S.ravel(), U.ravel(), np.full(N, T_rem)])
+def resample_guess(S, U, T, N_new):
+    # initial guess for the retry with a finer grid (1 Dec): a solved trajectory (N steps) resampled onto
+    # N_new steps over the same flight time T. Used when the replay check fails at N and the OCP is solved
+    # again with N_new steps; the coarse solution is already close, so IPOPT only has to refine it
+    tau_s, tau_s_new = np.linspace(0, 1, S.shape[0]), np.linspace(0, 1, N_new + 1)
+    tau_u, tau_u_new = np.linspace(0, 1, U.shape[0]), np.linspace(0, 1, N_new)
+    S_new = np.column_stack([np.interp(tau_s_new, tau_s, S[:, j]) for j in range(S.shape[1])])
+    S_new[:, 6:10] /= np.linalg.norm(S_new[:, 6:10], axis=1, keepdims=True)   # back to |q| = 1
+    U_new = np.column_stack([np.interp(tau_u_new, tau_u, U[:, j]) for j in range(U.shape[1])])
+    return np.concatenate([S_new.ravel(), U_new.ravel(), np.full(N_new, T)])

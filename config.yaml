@@ -71,11 +71,12 @@ fault:              # used by main_ocp.py (the OCP knows the fault)
 visualization:
   plot: true         # Whether to plot states over time
   animate: true       # Whether to animate the vehicle
+  post_check_log: false  # show the post-check log of all runs so far at the end (also: python plot_post_check.py)
   
 ocp:
   horizon: 200        # number of time steps
   T_apollo: 208       # Apollo 11 high gate (TFI 8:26) -> touchdown (11:54) [s]
-  T_factor: 1.2       # T_max = T_factor * T_apollo; since stage 3 only a loose bound for the solver: the propellant (m >= m_dry) limits the flight time
+  T_factor: 1.4       # T_max = T_factor * T_apollo (1.4 since 1 Dec, was 1.2); since stage 3 only a loose bound for the solver: the propellant (m >= m_dry) limits the flight time
   T_min: 1.0          # lower bound on T [s], keeps dt = T/N > 0
   w_T: 0.0            # cost weight on the mission time T (0 = T only through the cost terms)
   w_m: 0.1            # cost weight on the main-engine propellant used [1/kg] (stage 3d). >= ~0.3 gives the fuel-optimal landing (touches down at the v_z limit); >= 10 makes the OCP use the (uncounted) RCS instead. PLACEHOLDER
@@ -103,10 +104,24 @@ ocp:
     v_h_max: 0.5       # max horizontal speed, per axis [m/s]
     tilt_max_deg: 2.0  # max tilt = angle of the thrust axis from vertical (yaw free) [deg]
     w_max_deg: 1.0     # max angular rate, per axis [deg/s]
+  backoff: 0.05       # the OCP uses all 'landing' limits (r, v_z_max, v_h_max, tilt_max_deg, w_max_deg) times (1 - backoff); the replay check judges against the full values
+  glide_slope:        # z >= tan(gamma) * horizontal distance to the site, nodes 1 ... N-1 (cone with its tip at the site)
+    gamma_deg: 5.0     # [deg] chosen 1 Dec (14 pushed the alpha 0.5 nominal into T_max; Apollo about 16, high gate itself at 15.4)
+    eps: 1.0           # [m] smooths the distance at the site
   sink_rate:          # sink-rate limit (Apollo abort line): -v_z <= v_td + z / T_ti at nodes 1 ... N-1
     T_ti: 20.0         # min time to impact at the current sink rate [s] (Apollo 1972, Fig. 19: about 20-23 s)
     v_td: 1.0          # floor near the ground [m/s], so touchdown stays possible (= landing v_z_max)
+    w_soft: 1000.0     # SOFT since 1 Dec: L1 penalty per m of violation integral (slack m/s times s); large -> exact where the line can be held. PLACEHOLDER
+    slack_max: 5.0     # hard cap: the line may be exceeded by at most this much [m/s] (1 Dec, open question for the 8 Dec meeting)
 
+post_check:           # recovery check after every solved OCP (flow of 30 Nov, in quas since 1 Dec)
+  substeps: 50        # fine replay: RK4 sub-steps per OCP step (q renormalised after each)
+  horizon_retry: 1000 # replay failed -> solve once more with this many steps (guess = coarse solution resampled), replay again; 1000 since 1 Dec (400 still failed for spinning recoveries; the solver build takes about 2 min, only once per run)
+  fly_on_max: 5.0     # replay still above the ground at T: fly on with the actuators frozen until z = 0, at most this long [s]; no touchdown -> fail
+  # counters (check only): the worst value of every run goes to the log, runs past these thresholds are counted
+  gamma_min_deg: 4.8  # glide slope: elevation angle seen from the landing site, outside the landing radius [deg]; a bit under the 5 deg constraint, so only dips between the nodes count
+  w_path_max_deg: 27.0  # largest |w| along the flight [deg/s] (= 3 s of full angular acceleration, about 9 deg/s^2)
+  log: results/post_check_log.csv   # one row per OCP solve, appended (results/ is not in git)
 
 batch:
   num_cpus: 4     # number of CPUs for multiprocessing; check first how many your machine has and don't assign all of them; also more is not necessarily faster because of the coordination overhead

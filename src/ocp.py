@@ -28,7 +28,12 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         Q = ca.DM(np.diag(np.array(self.config['ocp']['Q']) / x_scale**2))                # state cost weights
         R = ca.DM(np.diag(np.array(self.config['ocp']['R']) / self.vehicle.u_dot_max**2))  # control cost weights (rates scaled by their limits)        
         sink = self.config['ocp']['sink_rate']        # sink-rate limit (Apollo abort line)
-        land = self.config['ocp']['landing']          # touchdown tolerances 
+        land = dict(self.config['ocp']['landing'])    # touchdown tolerances (the real limits)
+        # back-off (1 Dec): the OCP aims a bit inside the limits, so the small error of the coarse
+        # grid does not push the replayed touchdown over them (the replay check uses the real limits)
+        backoff = self.config['ocp']['backoff']
+        for key in ('r', 'v_z_max', 'v_h_max', 'tilt_max_deg', 'w_max_deg'):
+            land[key] *= (1 - backoff) 
         Q_pN = self.config['ocp']['Q_pN']             # weight on the final distance from the target
 
         # casadi function of discrete dynamics
@@ -93,11 +98,25 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         #   -v_z <= v_td + z / T_ti   ->   v_z + z / T_ti >= -v_td   (linear in the state)
         #   node N is left out: with z_N = 0 it is v_z,N >= -v_td, the same as the touchdown bound
         #   (v_td = v_z_max) -> a duplicate row (redundant constraints made IPOPT stall, 26 Nov)
-        g_sink = ca.vertcat(*[S[5, k] + S[2, k] / sink['T_ti'] for k in range(1, N)])
+        # SOFT (1 Dec): a slack s_k >= 0 per node,  v_z + z / T_ti + s_k >= -v_td,  cost w_soft * sum dt s_k.
+        #   L1 penalty -> exact as long as the line can be held; the slack only opens where it physically
+        #   can't, e.g. right after a thrust fault while the nominal rides the line (made N 1000 infeasible)
+        Sl = ca.SX.sym('sl', N - 1)
+        g_sink = ca.vertcat(*[S[5, k] + S[2, k] / sink['T_ti'] + Sl[k - 1] for k in range(1, N)])
+        cost += sink['w_soft'] * T[0] / N * ca.sum1(Sl)       # integral of the violation [m] times the weight
 
-        g = ca.vertcat(g_eq, g_land, g_sink)
-        lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td'])])
-        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [1.0, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf)])
+        # glide slope (1 Dec): the lander stays above a cone with its tip at the landing site,
+        #   z_k >= tan(gamma) * d_k   at nodes 1 ... N-1,   d_k = sqrt(dx^2 + dy^2 + eps^2) - eps
+        #   (d_k = horizontal distance, made smooth at the site by eps). Stops the OCP from touching the
+        #   ground before the site and hopping on (alpha 0.4 nominal, found 1 Dec)
+        gs = self.config['ocp']['glide_slope']
+        tan_g, eps = np.tan(np.deg2rad(gs['gamma_deg'])), gs['eps']
+        g_gs = ca.vertcat(*[S[2, k] - tan_g * (ca.sqrt((S[0, k] - S_goal[0, k])**2 + (S[1, k] - S_goal[1, k])**2 + eps**2) - eps)
+                            for k in range(1, N)])
+
+        g = ca.vertcat(g_eq, g_land, g_sink, g_gs)
+        lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td']), np.zeros(N - 1)])
+        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [1.0, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf), np.full(N - 1, np.inf)])
 
         # constraints on decision variables (states and controls) -> lbx and ubx
         s_lb = np.full(n_states, -np.inf)
@@ -109,8 +128,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             s_lb[self.vehicle.i_m] = self.vehicle.m_dry   # can't burn more descent propellant than the tanks hold
         u_lb = -self.vehicle.u_dot_max     # rate limits on the input u_dot
         u_ub = self.vehicle.u_dot_max       
-        lbx = np.concatenate([np.tile(s_lb, N+1), np.tile(u_lb, N), np.full(N, T_min)])
-        ubx = np.concatenate([np.tile(s_ub, N+1), np.tile(u_ub, N), np.full(N, T_max)])
+        lbx = np.concatenate([np.tile(s_lb, N+1), np.tile(u_lb, N), np.full(N, T_min), np.zeros(N - 1)])        # last: sink slack >= 0
+        ubx = np.concatenate([np.tile(s_ub, N+1), np.tile(u_ub, N), np.full(N, T_max), np.full(N - 1, sink['slack_max'])])   # hard cap on the sink violation
 
         # touchdown bounds on the last node (stage 1d-0); state order [p, v, q, w, u]
         i_N = n_states * N                  # index where the last state starts in x
@@ -128,7 +147,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # collecting all decision variables in one vector
         # the vector is called x, because this is the way casadi specifies the 
         # vector of decision variables; don't confuse it with the position x, which is a scalar
-        x = ca.vertcat(ca.vec(S), ca.vec(U), T)
+        x = ca.vertcat(ca.vec(S), ca.vec(U), T, Sl)
 
         # vector of parameters
         # benefit of specifying them as parameters: solver does not need to be
@@ -164,6 +183,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         self.solver_warm = ca.nlpsol('solver_warm', 'ipopt', nlp, opts_warm)
 
         self.N = N
+        self.n_x = x.shape[0]
         self.T_min = T_min
         self.T_max = T_max
         self.n_states = n_states
@@ -225,6 +245,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
                 x_init = np.concatenate([np.tile(s0, self.N + 1),
                                         np.zeros(self.n_controls * self.N),
                                         np.full(self.N, T_init)])
+            if len(x_init) < self.n_x:
+                x_init = np.concatenate([x_init, np.zeros(self.n_x - len(x_init))])   # guesses come without the slacks: start them at 0
             start = {'x0': x_init}
 
         t0 = time.perf_counter()
@@ -242,7 +264,9 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         S_opt = x_opt[:n_S].reshape(self.N + 1, self.n_states)   # (N+1, N_states)
         n_U = self.n_controls * self.N
         U_opt = x_opt[n_S:n_S + n_U].reshape(self.N, self.n_controls)     # (N,   N_controls)
-        T_opt = x_opt[-1]
+        T_opt = x_opt[n_S + n_U]
+        i_sl = n_S + n_U + self.N
+        slack = x_opt[i_sl:i_sl + self.N - 1]                # sink-rate slack per node 1 ... N-1 [m/s]
         self.dt = T_opt / self.N
 
         stats = self.last_solver.stats()
@@ -253,6 +277,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             'solve_time': self.t_solve,
             'cost': float(sol['f']),
             'T': T_opt,
+            'sink_slack_max': slack.max(),                   # largest violation of the sink-rate line [m/s]
+            'sink_slack_int': slack.sum() * T_opt / self.N,  # its time integral [m]
         }
 
         # fuel: main engines from the mass state; RCS not in the dynamics -> computed from the solution

@@ -281,3 +281,106 @@ def plot_results(time, states, controls, vehicle, s_goal=None, title=None, fault
 
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     plt.show()
+
+def plot_post_check_log(path, config):
+    # post-check log of all runs so far (1 Dec), one point per OCP solve, x = row in the log.
+    # top: gap between the OCP nodes and the fine replay (how coarse the OCP grid is)
+    # middle: worst touchdown value / real limit, lowest glide slope, largest |w| (check-only limits counted)
+    # filled dot = solve with the normal horizon, open square = retry with horizon_retry; red x = replay failed
+    # bottom (2 Dec): table with the counts and mean / median / max, N = horizon and the retries in separate columns
+    import csv
+    with open(path, newline='') as f:
+        rows = [r for r in csv.DictReader(f)]
+    if not rows:
+        print(f"post-check log {path} is empty")
+        return
+    pc, backoff = config['post_check'], config['ocp']['backoff']
+    N0 = config['ocp']['horizon']
+
+    def col(key):
+        return np.array([float(r[key]) if r[key] not in ('', 'nan') else np.nan for r in rows])
+
+    run = np.arange(1, len(rows) + 1)
+    retry = np.array([r['N'] != str(N0) for r in rows])
+    failed = np.array([r['replay_pass'] == 'False' for r in rows])
+    replayed = np.array([r['replay_pass'] != '' for r in rows])     # IPOPT solved it -> it has a replay
+    n_ocp_fail = int((~replayed).sum())
+    BLUE, RED, GREY = "#2a78d6", "#d03b3b", "#52514e"
+
+    def dots(ax, y, ylabel, title, logy=False):
+        ok = ~np.isnan(y)
+        for mask, kw in ((~retry & ~failed, dict(marker='o', color=BLUE)),
+                         (retry & ~failed, dict(marker='s', mfc='none', color=BLUE)),
+                         (failed, dict(marker='x', color=RED))):
+            m = mask & ok
+            ax.plot(run[m], y[m], linestyle='none', markersize=6, **kw)
+        ax.set_title(title, fontsize=10)
+        ax.set_ylabel(ylabel)
+        if logy:
+            ax.set_yscale('log')
+        ax.grid(alpha=0.25)
+
+    # 3 rows: two rows of panels, the table across the whole width below them
+    fig = plt.figure(figsize=(15, 11))
+    grid = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.7])
+    axs = np.array([[fig.add_subplot(grid[i, j]) for j in range(3)] for i in range(2)])
+    ax_tab = fig.add_subplot(grid[2, :])
+
+    dots(axs[0, 0], col('err_pos_m'), 'm', 'OCP vs replay: max position gap', logy=True)
+    dots(axs[0, 1], col('err_vel_mps'), 'm/s', 'OCP vs replay: max velocity gap', logy=True)
+    dots(axs[0, 2], col('err_att_deg'), 'deg', 'OCP vs replay: max attitude gap', logy=True)
+
+    ax = axs[1, 0]
+    dots(ax, col('worst_ratio'), 'touchdown value / real limit',
+         f"Worst touchdown value: {int(failed.sum())} of {int(replayed.sum())} replays failed", logy=True)
+    ax.axhline(1.0, color=RED, linestyle='--', linewidth=1, label='real limit')
+    ax.axhline(1 - backoff, color=GREY, linestyle=':', linewidth=1, label=f'OCP target (back-off {backoff:.0%})')
+    ax.legend(fontsize=8, loc='upper left')
+
+    ax = axs[1, 1]
+    gam = col('gamma_min_deg')
+    dots(ax, gam, 'deg', f"Lowest glide slope: {int(np.sum(gam < pc['gamma_min_deg']))} runs below {pc['gamma_min_deg']} deg")
+    ax.axhline(pc['gamma_min_deg'], color=GREY, linestyle='--', linewidth=1)
+
+    ax = axs[1, 2]
+    w = col('w_path_max_degps')
+    dots(ax, w, 'deg/s', f"Largest |w| in flight: {int(np.sum(w > pc['w_path_max_deg']))} runs above {pc['w_path_max_deg']} deg/s")
+    ax.axhline(pc['w_path_max_deg'], color=GREY, linestyle='--', linewidth=1)
+
+    for ax in axs[1]:
+        ax.set_xlabel('run (row in the log)')
+
+    # table (2 Dec): one column per grid; the gaps and the touchdown ratio as mean / median / max
+    # over the solves of that column that have a replay ('-' = no such solve)
+    def stats(key, mask, fmt):
+        y = col(key)[mask]
+        y = y[~np.isnan(y)]
+        if len(y) == 0:
+            return '-'
+        return f"{np.mean(y):{fmt}}  /  {np.median(y):{fmt}}  /  {np.max(y):{fmt}}"
+
+    groups = [~retry, retry]
+    cells = [[str(int(g.sum())) for g in groups],
+             [str(int((g & ~replayed).sum())) for g in groups],
+             [f"{int((g & replayed & ~failed).sum())} / {int((g & failed).sum())}" for g in groups],
+             [stats('err_pos_m', g, '.2g') for g in groups],
+             [stats('err_vel_mps', g, '.2g') for g in groups],
+             [stats('err_att_deg', g, '.2g') for g in groups],
+             [stats('worst_ratio', g, '.3f') for g in groups]]
+    labels = ['OCP solves', 'IPOPT failed (no replay)', 'replay passed / failed',
+              'position gap [m]   mean / median / max', 'velocity gap [m/s]   mean / median / max',
+              'attitude gap [deg]   mean / median / max', 'worst touchdown value / limit   mean / median / max']
+    ax_tab.axis('off')
+    tab = ax_tab.table(cellText=cells, rowLabels=labels, colLabels=[f'N = {N0}', f"retry N = {pc['horizon_retry']}"],
+                       colWidths=[0.28, 0.28], cellLoc='center', loc='center')
+    tab.auto_set_font_size(False)
+    tab.set_fontsize(9)
+    tab.scale(1, 1.4)
+
+    handles = [Line2D([], [], marker='o', linestyle='none', color=BLUE, label=f'N = {N0}'),
+               Line2D([], [], marker='s', mfc='none', linestyle='none', color=BLUE, label=f"retry N = {pc['horizon_retry']}"),
+               Line2D([], [], marker='x', linestyle='none', color=RED, label='replay failed')]
+    fig.legend(handles=handles, loc='upper right', ncol=3, fontsize=9)
+    fig.suptitle(f"Post-check log: {len(rows)} OCP solves, {n_ocp_fail} not solved by IPOPT (not shown)", x=0.02, ha='left')
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    plt.show()

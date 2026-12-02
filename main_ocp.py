@@ -1,11 +1,13 @@
+import copy
 import yaml
 import numpy as np
 from src.vehicle import Vehicle
 from src.ocp import OCP_tracking
 from src.faults import make_fault
-from src.guess import apollo_gate_guess, fault_tail_guess
+from src.guess import apollo_gate_guess, resample_guess
+from src.post_check import PostCheck
 from utils.animation import visualize_3d
-from utils.plotting import plot_results, actuator_box
+from utils.plotting import plot_results, actuator_box, plot_post_check_log
 
 
 
@@ -37,33 +39,85 @@ if __name__ == '__main__':
 
     # instantiate the OCP solver
     ocp = OCP_tracking(config=config, vehicle=vehicle)
+    alpha = config['ocp']['alpha']
+    pc = config['post_check']
+    post = PostCheck(config, vehicle)              # replay check + post-check log
+    fine = {}                                      # OCP with horizon_retry steps, built only when a replay fails
+
+    def check_and_log(stage, flt, tf, o, S, U, info):
+        # replay check of one solve (only if IPOPT solved it) and one row in the post-check log
+        row = dict(scenario=sim['scenario'], alpha=alpha, stage=stage, fault=flt['name'], t_frac=tf, N=o.N,
+                   status=info['status'], iterations=info['iterations'], solve_time_s=info['solve_time'], T_s=info['T'],
+                   sink_slack_max=info['sink_slack_max'], sink_slack_int=info['sink_slack_int'])
+        chk = None
+        if info['success']:
+            chk = post.check(S, U, info['T'], flt, s_goal)
+            row.update(chk)
+            print(f"replay check (N = {o.N}): {'PASS' if chk['replay_pass'] else 'FAIL'}, worst {chk['worst_key']} "
+                  f"at {chk['worst_ratio']:.3f} of the limit; gap to the OCP nodes: {chk['err_pos_m']:.2g} m, "
+                  f"{chk['err_vel_mps']:.2g} m/s, {chk['err_att_deg']:.2g} deg")
+            print(f"post-check: lowest glide slope {chk['gamma_min_deg']:.1f} deg (counted below {pc['gamma_min_deg']}), "
+                  f"largest |w| {chk['w_path_max_degps']:.1f} deg/s (counted above {pc['w_path_max_deg']})")
+        post.log(**row)
+        return chk
+
+    def checked_solve(stage, s_start, flt, tf, margin=0.0, **solve_kw):
+        # solve (N steps) -> replay check -> if IPOPT solved it but the replay fails: solve once more with
+        # horizon_retry steps (guess = the coarse solution resampled) -> replay check again
+        o = ocp
+        sol = o.solve(s_start, s_goal, fault=flt, margin=margin, **solve_kw)
+        S, U, info = o.extract_sol(sol)
+        print(f"{stage}: {info['status']}, {info['iterations']} iterations, {info['solve_time']:.1f} s, T = {info['T']:.2f} s")
+        chk = check_and_log(stage, flt, tf, o, S, U, info)
+        if info['success'] and not chk['replay_pass']:
+            if 'ocp' not in fine:
+                cfg_fine = copy.deepcopy(config)
+                cfg_fine['ocp']['horizon'] = pc['horizon_retry']
+                fine['ocp'] = OCP_tracking(config=cfg_fine, vehicle=vehicle)
+            o = fine['ocp']
+            print(f"replay failed -> solving again with N = {o.N}")
+            sol = o.solve(s_start, s_goal, fault=flt, margin=margin, x_init=resample_guess(S, U, info['T'], o.N))
+            S, U, info = o.extract_sol(sol)
+            print(f"{stage} (N = {o.N}): {info['status']}, {info['iterations']} iterations, "
+                  f"{info['solve_time']:.1f} s, T = {info['T']:.2f} s")
+            chk = check_and_log(stage, flt, tf, o, S, U, info)
+        return o, sol, S, U, info, chk
+
+    def finish(msg=None):
+        # end of the run: running counts of the post-check log, the log plot if switched on, then exit
+        c = post.counts()
+        print(f"post-check log ({pc['log']}): {c['n']} replays so far, {c['n_fail']} failed the landing limits, "
+              f"{c['n_gamma']} below the glide slope {pc['gamma_min_deg']} deg, {c['n_w']} above |w| {pc['w_path_max_deg']} deg/s")
+        if config['visualization']['post_check_log']:
+            plot_post_check_log(pc['log'], config)
+        raise SystemExit(msg if msg else 0)
 
     # first solve OCP nominal; from high gate with a guess through the Apollo 11 gates (a constant
     # guess at s0 does not converge over 8 km, 27 Nov)
     x_init = apollo_gate_guess(vehicle, s0, hg['gates'], ocp.N) if sim['scenario'] == 'high_gate' else None
-    alpha = config['ocp']['alpha']
     nominal = make_fault(vehicle)                  # kind 'none'
-    sol_nom = ocp.solve(s0, s_goal, x_init=x_init, margin=alpha)   # nominal with the margin alpha
-    S_nom, U_nom, info_nom = ocp.extract_sol(sol_nom)
-    print(f"nominal (alpha {alpha}): {info_nom['status']}, {info_nom['iterations']} iterations, "
-          f"T = {info_nom['T']:.2f} s, fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
+    _, sol_nom, S_nom, U_nom, info_nom, chk_nom = checked_solve('nominal', s0, nominal, '', margin=alpha, x_init=x_init)
+    print(f"nominal (alpha {alpha}): fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
     if not info_nom['success']:
         # a recovery from a failed nominal means nothing, and a failed run needs no plots
-        raise SystemExit(f"STOP: nominal failed ({info_nom['status']}), no fault solve and no plots")
-    t_nom = np.linspace(0, info_nom['T'], ocp.N + 1)
+        finish(f"STOP: nominal failed ({info_nom['status']}), no fault solve and no plots")
+    if not chk_nom['replay_pass']:
+        finish("STOP: the nominal fails the replay check (also after the retry), no fault solve and no plots")
+    N_nom = U_nom.shape[0]                         # ocp.N, or horizon_retry if the nominal needed the retry
+    t_nom = np.linspace(0, info_nom['T'], N_nom + 1)
 
-    def report(sol, info):
+    def report(o, sol, info):
         # constraint violation: how far g lies outside [lbg, ubg] (0 when all constraints hold)
         g_val = sol['g'].full().ravel()
-        viol = max(np.max(ocp.lbg - g_val), np.max(g_val - ocp.ubg), 0.0)
+        viol = max(np.max(o.lbg - g_val), np.max(g_val - o.ubg), 0.0)
         print(f"max constraint violation: {viol:.3g}")
         print(f"fuel: main engines {info['fuel']:.1f} kg (m_N = {info['m_N']:.1f} kg), RCS {info['rcs_fuel']:.2f} kg")
         print(f"|q| check: max offset {info['q_norm_max_err']:.1e}, "
-              f"{info['q_norm_n_off']} of {ocp.N + 1} nodes above {config['ocp']['q_norm_tol']:.0e}")
+              f"{info['q_norm_n_off']} of {o.N + 1} nodes above {config['ocp']['q_norm_tol']:.0e}")
 
     if fault['kind'] == 'none':
         # no fault: show the nominal itself (with its margin box), no second solve
-        report(sol_nom, info_nom)
+        report(ocp, sol_nom, info_nom)
         if config['visualization']['plot']:
             plot_results(t_nom, S_nom, U_nom, vehicle, s_goal=s_goal, fault=nominal,
                          box=actuator_box(nominal, alpha),
@@ -71,30 +125,32 @@ if __name__ == '__main__':
                                f"fuel {info_nom['fuel']:.0f} kg")
         if config['visualization']['animate']:
             visualize_3d(S_nom, time=t_nom)
-        raise SystemExit(0)
+        finish()
 
     # solve the OCP with the fault
-    k_f = int(round(t_frac * ocp.N))               # fault node on the nominal grid
+    k_f = int(round(t_frac * N_nom))               # fault node on the nominal grid
     t_f = t_nom[k_f]
-    if k_f == 0:
+    if k_f == 0 and N_nom == ocp.N:
         # fault at the start: warm start from the nominal (primal + multipliers)
-        sol = ocp.solve(s0, s_goal, fault=fault, warm=sol_nom)
+        o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, warm=sol_nom)
     else:
-        # fault later: recovery OCP from the nominal state at node k_f, guess = nominal tail (cold solver)
-        s0, x_init_f = fault_tail_guess(S_nom, U_nom, info_nom['T'], k_f)
+        # fault later (or a nominal on the retry grid): recovery OCP from the nominal state at node k_f,
+        # guess = nominal tail resampled onto the recovery grid (cold solver)
+        s0 = S_nom[k_f].copy()
+        x_init_f = resample_guess(S_nom[k_f:], U_nom[k_f:], info_nom['T'] * (N_nom - k_f) / N_nom, ocp.N)
         print(f"fault at t = {t_f:.1f} s (node {k_f}): z = {s0[2]:.0f} m, x = {s0[0]:.0f} m, "
               f"v = ({s0[3]:.1f}, {s0[5]:.1f}) m/s, m = {s0[vehicle.i_m]:.0f} kg")
-        sol = ocp.solve(s0, s_goal, fault=fault, x_init=x_init_f)
-    # extract the solution
-    S_opt, U_opt, info = ocp.extract_sol(sol)
-    print(f"solver: {info['status']}, {info['iterations']} iterations, "
-          f"{info['solve_time']:.1f} s, cost {info['cost']:.4g}, T = {info['T']:.2f} s")
+        o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, x_init=x_init_f)
+    print(f"cost {info['cost']:.4g}")
     if not info['success']:
-        raise SystemExit(f"NOT RECOVERED: {info['status']}, no plots")
-    report(sol, info)
+        finish(f"NOT RECOVERED: {info['status']}, no plots")
+    if not chk['replay_pass']:
+        finish(f"NOT RECOVERED: the replay at N = {o_rec.N} misses the landing limits "
+               f"({chk['worst_key']} at {chk['worst_ratio']:.3f} of the limit), no plots")
+    report(o_rec, sol, info)
 
     # the whole flight: nominal until the fault, then the recovery (time shifted to start at t_f)
-    t_rec = t_f + np.linspace(0, info['T'], ocp.N + 1)
+    t_rec = t_f + np.linspace(0, info['T'], o_rec.N + 1)
     pre = None
     if k_f > 0:
         pre = dict(time=t_nom[:k_f + 1], states=S_nom[:k_f + 1], controls=U_nom[:k_f],
@@ -113,3 +169,4 @@ if __name__ == '__main__':
     if config['visualization']['animate']:
         visualize_3d(np.vstack([S_nom[:k_f], S_opt]), time=np.concatenate([t_nom[:k_f], t_rec]),
                      t_fault=t_f, fault_name=fault['name'], ghost=S_nom[k_f:, 0:3])
+    finish()
