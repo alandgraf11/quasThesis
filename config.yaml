@@ -63,10 +63,10 @@ simulation:
   u_dot: [0, 0, 0, 0, 0]
 
 fault:              # used by main_ocp.py (the OCP knows the fault)
-  kind: none        # none | weak | out | stuck | slow | cap 
-  actuator: 0       # 0 = delta_1, 1 = delta_2, 2 = m_x, 3 = m_y, 4 = m_z
-  value: 0.8       # weak: remaining effectiveness, stuck: stuck value, slow: remaining rate fraction
-  t_frac: 0.0       # fault time as a fraction of the nominal flight time (0 = at the start; < 1)
+  kind: out        # none | weak | out | stuck | slow | cap 
+  actuator: 3       # 0 = delta_1, 1 = delta_2, 2 = m_x, 3 = m_y, 4 = m_z
+  value: 0.6       # weak: remaining effectiveness, stuck: stuck value, slow: remaining rate fraction
+  t_frac: 0.2       # fault time as a fraction of the nominal flight time (0 = at the start; < 1)
 
 visualization:
   plot: true         # Whether to plot states over time
@@ -81,7 +81,7 @@ ocp:
   w_T: 0.0            # cost weight on the mission time T (0 = T only through the cost terms)
   w_m: 0.1            # cost weight on the main-engine propellant used [1/kg] (stage 3d). >= ~0.3 gives the fuel-optimal landing (touches down at the v_z limit); >= 10 makes the OCP use the (uncounted) RCS instead. PLACEHOLDER
   max_iter: 3000      # IPOPT iteration cap (both solvers); iterations, not CPU time -> reproducible. 3000 = standard from 27 Nov (high gate solves in ~190 it; 500 was too tight). PLACEHOLDER: decides how long an unrecoverable run costs
-  alpha: 0.3          # nominal margin: the nominal OCP may only use the share 1 - alpha of each actuator's range (throttle max, RCS +-); recoveries get the full box. Value open (study later)
+  alpha: 0.0          # nominal margin: the nominal OCP may only use the share 1 - alpha of each actuator's range (throttle max, RCS +-); recoveries get the full box. Value open (study later)
 
   # state weights, 19 values: p (3), v (3), q (4), w (3), u (5), m (1)
   # write small numbers as 1.0e-3, not 1e-3 (PyYAML reads 1e-3 as text)

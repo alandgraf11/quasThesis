@@ -287,7 +287,8 @@ def plot_post_check_log(path, config):
     # top: gap between the OCP nodes and the fine replay (how coarse the OCP grid is)
     # middle: worst touchdown value / real limit, lowest glide slope, largest |w| (check-only limits counted)
     # filled dot = solve with the normal horizon, open square = retry with horizon_retry; red x = replay failed
-    # bottom (2 Dec): table with the counts and mean / median / max, N = horizon and the retries in separate columns
+    # bottom (2 Dec): table with the counts and mean / median / max, N = horizon and the retries in separate columns;
+    # also the IPOPT iterations (solved / failed apart) and how many solves stopped at max_iter
     import csv
     with open(path, newline='') as f:
         rows = [r for r in csv.DictReader(f)]
@@ -304,6 +305,7 @@ def plot_post_check_log(path, config):
     retry = np.array([r['N'] != str(N0) for r in rows])
     failed = np.array([r['replay_pass'] == 'False' for r in rows])
     replayed = np.array([r['replay_pass'] != '' for r in rows])     # IPOPT solved it -> it has a replay
+    capped = np.array([r['status'] == 'Maximum_Iterations_Exceeded' for r in rows])
     n_ocp_fail = int((~replayed).sum())
     BLUE, RED, GREY = "#2a78d6", "#d03b3b", "#52514e"
 
@@ -322,7 +324,7 @@ def plot_post_check_log(path, config):
 
     # 3 rows: two rows of panels, the table across the whole width below them
     fig = plt.figure(figsize=(15, 11))
-    grid = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.7])
+    grid = fig.add_gridspec(3, 3, height_ratios=[1, 1, 0.95])
     axs = np.array([[fig.add_subplot(grid[i, j]) for j in range(3)] for i in range(2)])
     ax_tab = fig.add_subplot(grid[2, :])
 
@@ -366,10 +368,16 @@ def plot_post_check_log(path, config):
              [stats('err_pos_m', g, '.2g') for g in groups],
              [stats('err_vel_mps', g, '.2g') for g in groups],
              [stats('err_att_deg', g, '.2g') for g in groups],
-             [stats('worst_ratio', g, '.3f') for g in groups]]
+             [stats('worst_ratio', g, '.3f') for g in groups],
+             # 2 Dec: IPOPT iterations, for choosing max_iter (solved and failed solves apart; failed at the cap counted)
+             [stats('iterations', g & replayed, '.0f') for g in groups],
+             [stats('iterations', g & ~replayed, '.0f') for g in groups],
+             [str(int((g & capped).sum())) for g in groups]]
     labels = ['OCP solves', 'IPOPT failed (no replay)', 'replay passed / failed',
               'position gap [m]   mean / median / max', 'velocity gap [m/s]   mean / median / max',
-              'attitude gap [deg]   mean / median / max', 'worst touchdown value / limit   mean / median / max']
+              'attitude gap [deg]   mean / median / max', 'worst touchdown value / limit   mean / median / max',
+              'IPOPT iterations, solved   mean / median / max', 'IPOPT iterations, failed   mean / median / max',
+              f"stopped at max_iter ({config['ocp']['max_iter']})"]
     ax_tab.axis('off')
     tab = ax_tab.table(cellText=cells, rowLabels=labels, colLabels=[f'N = {N0}', f"retry N = {pc['horizon_retry']}"],
                        colWidths=[0.28, 0.28], cellLoc='center', loc='center')
