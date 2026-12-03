@@ -124,6 +124,9 @@ post_check:           # recovery check after every solved OCP (flow of 30 Nov, i
   w_path_max_deg: 27.0  # largest |w| along the flight [deg/s] (= 3 s of full angular acceleration, about 9 deg/s^2)
   log: results/post_check_log.csv   # one row per OCP solve, appended (results/ is not in git)
   runs_dir: results/runs            # one npz per OCP solve, failed solves included; its name is run_id in the log (3 Dec)
+  margins: results/margins.csv      # analyze_runs.py: margins of every recovered run from its npz, rewritten each time (3 Dec)
+  bound_tol: 0.01     # "at a bound" = within this share of the actuator range / rate limit (3 Dec, PLACEHOLDER; matched IPOPT's active set within 1-5 points)
+  active_tol: 1.0e-6  # a multiplier above this counts as an active constraint (3 Dec; inactive ones are about 1e-8)
 
 batch:
   num_cpus: 4     # number of CPUs for multiprocessing; check first how many your machine has and don't assign all of them; also more is not necessarily faster because of the coordination overhead
