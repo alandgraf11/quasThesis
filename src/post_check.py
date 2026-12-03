@@ -11,7 +11,7 @@ LOG_FIELDS = ['time', 'scenario', 'alpha', 'stage', 'fault', 't_frac', 'N', 'sta
               'solve_time_s', 'T_s', 'replay_pass', 'worst_ratio', 'worst_key',
               'ratio_r', 'ratio_v_h', 'ratio_v_z', 'ratio_tilt', 'ratio_w', 'rising', 'touched', 'z_end_m', 'dt_touchdown_s',
               'err_pos_m', 'err_vel_mps', 'err_att_deg', 'gamma_min_deg', 'w_path_max_degps',
-              'sink_slack_max', 'sink_slack_int']
+              'sink_slack_max', 'sink_slack_int', 'run_id']
 
 
 class PostCheck():

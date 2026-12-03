@@ -254,6 +254,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
                      lbg=self.lbg, ubg=self.ubg, **start)
         self.last_solver = solver                        # extract_sol reads the stats of this one
         self.last_fault = fault                          # extract_sol needs it for the RCS fuel of a faulted axis
+        self.last_lbx, self.last_ubx, self.last_p = lbx, ubx, p   # bounds and parameters of this solve (run storage, 3 Dec)
 
         self.t_solve = time.perf_counter() - t0
         return sol
@@ -280,6 +281,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             'T': T_opt,
             'sink_slack_max': slack.max(),                   # largest violation of the sink-rate line [m/s]
             'sink_slack_int': slack.sum() * T_opt / self.N,  # its time integral [m]
+            'sink_slack': slack,                             # the whole slack vector (run storage, 3 Dec)
         }
 
         # fuel: main engines from the mass state; RCS not in the dynamics -> computed from the solution

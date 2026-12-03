@@ -6,6 +6,7 @@ from src.ocp import OCP_tracking
 from src.faults import make_fault
 from src.guess import apollo_gate_guess, resample_guess
 from src.post_check import PostCheck
+from src.run_store import save_run
 from utils.animation import visualize_3d
 from utils.plotting import plot_results, actuator_box, plot_post_check_log
 
@@ -44,11 +45,13 @@ if __name__ == '__main__':
     post = PostCheck(config, vehicle)              # replay check + post-check log
     fine = {}                                      # OCP with horizon_retry steps, built only when a replay fails
 
-    def check_and_log(stage, flt, tf, o, S, U, info):
-        # replay check of one solve (only if IPOPT solved it) and one row in the post-check log
+    def check_and_log(stage, flt, tf, o, sol, S, U, info, margin):
+        # replay check of one solve (only if IPOPT solved it) and one row in the post-check log;
+        # every solve (failed ones too) is saved as an npz first, its run_id goes into the log row
+        run_id = save_run(pc['runs_dir'], stage, o, sol, S, U, info, flt, t_frac=tf, alpha=alpha, margin=margin)
         row = dict(scenario=sim['scenario'], alpha=alpha, stage=stage, fault=flt['name'], t_frac=tf, N=o.N,
                    status=info['status'], iterations=info['iterations'], solve_time_s=info['solve_time'], T_s=info['T'],
-                   sink_slack_max=info['sink_slack_max'], sink_slack_int=info['sink_slack_int'])
+                   sink_slack_max=info['sink_slack_max'], sink_slack_int=info['sink_slack_int'], run_id=run_id)
         chk = None
         if info['success']:
             chk = post.check(S, U, info['T'], flt, s_goal)
@@ -68,7 +71,7 @@ if __name__ == '__main__':
         sol = o.solve(s_start, s_goal, fault=flt, margin=margin, **solve_kw)
         S, U, info = o.extract_sol(sol)
         print(f"{stage}: {info['status']}, {info['iterations']} iterations, {info['solve_time']:.1f} s, T = {info['T']:.2f} s")
-        chk = check_and_log(stage, flt, tf, o, S, U, info)
+        chk = check_and_log(stage, flt, tf, o, sol, S, U, info, margin)
         if info['success'] and not chk['replay_pass']:
             if 'ocp' not in fine:
                 cfg_fine = copy.deepcopy(config)
@@ -80,7 +83,7 @@ if __name__ == '__main__':
             S, U, info = o.extract_sol(sol)
             print(f"{stage} (N = {o.N}): {info['status']}, {info['iterations']} iterations, "
                   f"{info['solve_time']:.1f} s, T = {info['T']:.2f} s")
-            chk = check_and_log(stage, flt, tf, o, S, U, info)
+            chk = check_and_log(stage, flt, tf, o, sol, S, U, info, margin)
         return o, sol, S, U, info, chk
 
     def finish(msg=None):
