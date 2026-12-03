@@ -134,6 +134,7 @@ post_check:           # recovery check after every solved OCP (flow of 30 Nov, i
   margins: results/margins.csv      # analyze_runs.py: margins of every recovered run from its npz, rewritten each time (3 Dec)
   bound_tol: 0.01     # "at a bound" = within this share of the actuator range / rate limit (3 Dec, PLACEHOLDER; matched IPOPT's active set within 1-5 points)
   active_tol: 1.0e-6  # a multiplier above this counts as an active constraint (3 Dec; inactive ones are about 1e-8)
+  failures: results/failures.csv    # analyze_runs.py: cause of every not-recovered case (violation as seconds of full post-fault capability), rewritten each time (3 Dec)
 
 batch:
   num_cpus: 4     # number of CPUs for multiprocessing; check first how many your machine has and don't assign all of them; also more is not necessarily faster because of the coordination overhead
