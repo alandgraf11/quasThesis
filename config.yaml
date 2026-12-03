@@ -82,6 +82,13 @@ ocp:
   w_m: 0.1            # cost weight on the main-engine propellant used [1/kg] (stage 3d). >= ~0.3 gives the fuel-optimal landing (touches down at the v_z limit); >= 10 makes the OCP use the (uncounted) RCS instead. PLACEHOLDER
   max_iter: 3000      # IPOPT iteration cap (both solvers); iterations, not CPU time -> reproducible. 3000 = standard from 27 Nov (high gate solves in ~190 it; 500 was too tight). PLACEHOLDER: decides how long an unrecoverable run costs
   alpha: 0.0          # nominal margin: the nominal OCP may only use the share 1 - alpha of each actuator's range (throttle max, RCS +-); recoveries get the full box. Value open (study later)
+  elastic:            # elastic OCP (step 3, 3 Dec, TEST): each actuator's design limit may grow by Delta_i >= 0 (share of its limit), cost sum(Delta) + eps * normal cost
+    on: false         # true only for the elastic solve (it adds 5 variables, 8 N rows and 2 x 5 parameters)
+    eps: 1.0e-4       # PLACEHOLDER: weight of the normal cost (tie-break only); runs only after a failed normal OCP
+    sink_hard: true   # sink line held in the elastic solve (slack 0); the soft line let it sink at the 5 m/s cap instead (3 Dec)
+    sink_window: 5.0  # [s] after the fault the line stays soft this long (can't be held right after a thrust loss); PLACEHOLDER
+    T_fix: null       # [s] fixed flight time for the elastic solve, null = free T as in the normal OCP (option, value open: e.g. the nominal's remaining time)
+    d_max: 3.0        # PLACEHOLDER: largest growth (1 = double); 1 was hit by m_x in the engine-out test (3 Dec)
 
   # state weights, 19 values: p (3), v (3), q (4), w (3), u (5), m (1)
   # write small numbers as 1.0e-3, not 1e-3 (PyYAML reads 1e-3 as text)

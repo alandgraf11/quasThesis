@@ -117,6 +117,30 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         g = ca.vertcat(g_eq, g_land, g_sink, g_gs)
         lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td']), np.zeros(N - 1)])
         ubg = np.concatenate([np.zeros(g_eq.shape[0]), [1.0, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf), np.full(N - 1, np.inf)])
+        
+        # elastic OCP (step 3, 3 Dec): the design limit of each actuator may grow by Delta_i >= 0 (share of that limit)
+        #   upper, all 5:            u_i <= ub_i (1 + Delta_i)   ->  u_i - ub_i (1 + Delta_i) <= 0
+        #   lower, RCS only (lb < 0): u_i >= lb_i (1 + Delta_i)  ->  u_i - lb_i (1 + Delta_i) >= 0   (the engine floor stays)
+        #   one Delta per actuator: an RCS axis grows on both sides, the larger need decides
+        #   ub, lb are parameters of the solve: a cap grows with the design (value (1 + Delta)), LOE acts on top through lam
+        #   rows on nodes 1 ... N (node 0 is s0)
+        #   cost (3 Dec): sum(Delta) + eps * normal cost -> the smallest upgrade; the normal cost only picks among equal upgrades.
+        #   (w * sum(Delta) + normal cost made Delta depend on w: the OCP bought actuator size to lower tracking / sink cost)
+        el = self.config['ocp'].get('elastic', {})
+        self.elastic = bool(el.get('on', False))
+        D = ca.SX.sym('D', n_controls)
+        ub_el = ca.SX.sym('ub_el', n_controls)
+        lb_el = ca.SX.sym('lb_el', n_controls)
+        if self.elastic:
+            i_lo = [j for j in range(n_controls) if self.vehicle.u_lb[j] < 0]     # RCS axes
+            Us = S[self.vehicle.i_u, 1:]                                         # actuator states on nodes 1 ... N
+            g_up = ca.vertcat(*[Us[:, k] - ub_el * (1 + D) for k in range(N)])
+            g_lo = ca.vertcat(*[Us[i_lo, k] - lb_el[i_lo] * (1 + D[i_lo]) for k in range(N)])
+            g = ca.vertcat(g, g_up, g_lo)
+            lbg = np.concatenate([lbg, np.full(g_up.shape[0], -np.inf), np.zeros(g_lo.shape[0])])
+            ubg = np.concatenate([ubg, np.zeros(g_up.shape[0]), np.full(g_lo.shape[0], np.inf)])
+            cost = ca.sum1(D) + el['eps'] * cost
+            self.d_max = el['d_max']
 
         # constraints on decision variables (states and controls) -> lbx and ubx
         s_lb = np.full(n_states, -np.inf)
@@ -148,11 +172,17 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # the vector is called x, because this is the way casadi specifies the 
         # vector of decision variables; don't confuse it with the position x, which is a scalar
         x = ca.vertcat(ca.vec(S), ca.vec(U), T, Sl)
+        if self.elastic:
+            x = ca.vertcat(x, D)                                   # Delta last: the indices of everything else stay
+            lbx = np.concatenate([lbx, np.zeros(n_controls)])
+            ubx = np.concatenate([ubx, np.full(n_controls, self.d_max)])
 
         # vector of parameters
         # benefit of specifying them as parameters: solver does not need to be
         # instantiated every time that new parameters are specified
         p = ca.vertcat(s0, ca.vec(S_goal), lam, b_f, flow)
+        if self.elastic:
+            p = ca.vertcat(p, ub_el, lb_el)                        # the actuator box of this solve
 
         # setting up the nlp
         nlp = {'x': x,          # decision variables
@@ -227,12 +257,41 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # actuator bounds of this fault (a cap or a raised throttle floor) and margin on every node
         lbx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = u_lb
         ubx[:n_S].reshape(self.N + 1, self.n_states)[:, self.vehicle.i_u] = u_ub
+        if self.elastic:
+            el = self.config['ocp']['elastic']
+            # nodes 1 ... N: the box opens to the largest design (the g rows hold the real limit); node 0 keeps the box
+            x_lb, x_ub = u_lb.copy(), u_ub * (1 + self.d_max)
+            x_lb[u_lb < 0] *= (1 + self.d_max)                    # RCS lower side opens too, the engine floor stays
+            lbx[:n_S].reshape(self.N + 1, self.n_states)[1:, self.vehicle.i_u] = x_lb
+            ubx[:n_S].reshape(self.N + 1, self.n_states)[1:, self.vehicle.i_u] = x_ub
+            if fault['kind'] in ('out', 'stuck'):
+                ubx[self.n_x - self.n_controls + fault['actuator']] = 0.0   # a bigger dead / stuck actuator buys nothing
+            if el['T_fix'] is not None:
+                # fixed T (option): with a free T the elastic OCP traded T against Delta -> Delta depended on eps
+                lbx[n_S + n_U:n_S + n_U + self.N] = el['T_fix']
+                ubx[n_S + n_U:n_S + n_U + self.N] = el['T_fix']
+            if el['sink_hard']:
+                # sink line held: with the soft line the elastic OCP sank up to the 5 m/s cap instead of buying
+                # actuator size (an exploit, not a recovery) -> Delta = what is missing for a recovery within the abort line.
+                # Except a window right after the fault: there the line can't be held whatever the size (the nominal rides
+                # it, the throttle rate limit stays) -> soft (cap as usual) on the nodes inside sink_window seconds
+                if el['T_fix'] is not None:
+                    T_win = el['T_fix']                            # fixed T: the window is exact in seconds
+                else:
+                    x_T = warm['x'] if warm is not None else x_init
+                    T_win = float(np.ravel(x_T)[n_S + n_U])        # free T: counted from the start guess, grows with the solved T
+                n_win = int(np.ceil(el['sink_window'] / (T_win / self.N)))
+                i_sl = n_S + n_U + self.N                          # slack of node k sits at i_sl + k - 1
+                ubx[i_sl + n_win:i_sl + self.N - 1] = 0.0
+                self.n_win = n_win                                 # nodes in the window (for checks)
 
         # the fault acts at once: actuators outside the new bounds jump onto them
         s0 = s0.copy()
         s0[self.vehicle.i_u] = np.clip(s0[self.vehicle.i_u], u_lb, u_ub)
 
         p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f'], fault['flow']])
+        if self.elastic:
+            p = np.concatenate([p, u_ub, u_lb])
 
         if warm is not None:
             # warm start: everything from the earlier solution, solved by the warm-start solver
@@ -283,6 +342,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             'sink_slack_int': slack.sum() * T_opt / self.N,  # its time integral [m]
             'sink_slack': slack,                             # the whole slack vector (run storage, 3 Dec)
         }
+        if self.elastic:
+            info['Delta'] = x_opt[-self.n_controls:]         # design growth per actuator (share of its limit)
 
         # fuel: main engines from the mass state; RCS not in the dynamics -> computed from the solution
         m = S_opt[:, self.vehicle.i_m]
