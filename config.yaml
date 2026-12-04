@@ -53,6 +53,7 @@ simulation:
   high_gate:         # Apollo 11 high gate (Bennett 1970, TM X-58040, Table I: TFI 8:26)
     initial_state: [-8300, 0, 2291,  154.2, 0, -44.2,  0, -45.9, 0,  0, 0, 0]
     m_start: 8925    # [kg] PLACEHOLDER: own rocket-equation estimate, not sourced
+    thrust0: 26690   # [N] start thrust (body z, both engines equal): Apollo 11 ~6,000 lb at high gate (Bennett 1972 Fig. 8a, read off the plot) -> delta 0.64 (was hover 0.35)
     gates:           # later Apollo 11 gates, only for the initial guess (start = initial_state); Bennett 1970 Table I
       t:  [100, 208]       # [s] from high gate: low gate 10:06, touchdown 11:54
       x:  [-1118, 0]       # [m] low gate not in Table I: distance flown LG -> TD at a linearly falling v_x

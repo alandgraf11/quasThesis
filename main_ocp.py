@@ -21,11 +21,13 @@ if __name__ == '__main__':
     # instantiate the vehicle dynamics
     vehicle = Vehicle(config=config)
 
-    # start and goal: 12 rigid-body values from config + actuators at hover throttle
+    # start and goal: 12 rigid-body values from config + actuators (high gate: Apollo start thrust, else hover)
     sim = config['simulation']
     if sim['scenario'] == 'high_gate':
         hg = sim['high_gate']
-        s0 = vehicle.make_state(hg['initial_state'], m=hg['m_start'])
+        F_z_both = float(vehicle.B[2, 0] + vehicle.B[2, 1])   # body-z thrust at delta = 1 on both engines [N]
+        d0 = hg['thrust0'] / F_z_both                          # equal throttle for the Apollo thrust at high gate
+        s0 = vehicle.make_state(hg['initial_state'], u=[d0, d0, 0, 0, 0], m=hg['m_start'])
     elif sim['scenario'] == 'land50':
         s0 = vehicle.make_state(sim['initial_state'])
     else:
