@@ -45,7 +45,14 @@ if __name__ == '__main__':
     alpha = config['ocp']['alpha']
     pc = config['post_check']
     post = PostCheck(config, vehicle)              # replay check + post-check log
-    fine = {}                                      # OCP with horizon_retry steps, built only when a replay fails
+    fine = {}                                      # OCP with horizon_retry steps (nominal stage 2 and replay retries), built once
+
+    def fine_ocp():
+        if 'ocp' not in fine:
+            cfg_fine = copy.deepcopy(config)
+            cfg_fine['ocp']['horizon'] = pc['horizon_retry']
+            fine['ocp'] = OCP_tracking(config=cfg_fine, vehicle=vehicle)
+        return fine['ocp']
 
     def check_and_log(stage, flt, tf, o, sol, S, U, info, margin):
         # replay check of one solve (only if IPOPT solved it) and one row in the post-check log;
@@ -75,11 +82,7 @@ if __name__ == '__main__':
         print(f"{stage}: {info['status']}, {info['iterations']} iterations, {info['solve_time']:.1f} s, T = {info['T']:.2f} s")
         chk = check_and_log(stage, flt, tf, o, sol, S, U, info, margin)
         if info['success'] and not chk['replay_pass']:
-            if 'ocp' not in fine:
-                cfg_fine = copy.deepcopy(config)
-                cfg_fine['ocp']['horizon'] = pc['horizon_retry']
-                fine['ocp'] = OCP_tracking(config=cfg_fine, vehicle=vehicle)
-            o = fine['ocp']
+            o = fine_ocp()
             print(f"replay failed -> solving again with N = {o.N}")
             sol = o.solve(s_start, s_goal, fault=flt, margin=margin, x_init=resample_guess(S, U, info['T'], o.N))
             S, U, info = o.extract_sol(sol)
@@ -97,18 +100,34 @@ if __name__ == '__main__':
             plot_post_check_log(pc['log'], config)
         raise SystemExit(msg if msg else 0)
 
-    # first solve OCP nominal; from high gate with a guess through the Apollo 11 gates (a constant
-    # guess at s0 does not converge over 8 km, 27 Nov)
+    # nominal in two stages (7 Dec):
+    #   1) N steps from high gate with a guess through the Apollo 11 gates (a constant guess at s0 does not
+    #      converge over 8 km, 27 Nov). Kept as the exact warm start of a recovery at t_frac 0 (same start s0)
+    #   2) horizon_retry steps, guess = stage 1 resampled. This is THE nominal: replay check, fault state, plots.
+    #      At N 200 |q| drifted up to 6.9e-6 (alpha 0.495), at N 1000 about 1e-9; the fault state comes from it
     x_init = apollo_gate_guess(vehicle, s0, hg['gates'], ocp.N) if sim['scenario'] == 'high_gate' else None
     nominal = make_fault(vehicle)                  # kind 'none'
-    _, sol_nom, S_nom, U_nom, info_nom, chk_nom = checked_solve('nominal', s0, nominal, '', margin=alpha, x_init=x_init)
+    sol_nom1 = ocp.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x_init)
+    S_nom1, U_nom1, info_nom1 = ocp.extract_sol(sol_nom1)
+    save_run(pc['runs_dir'], 'nominal', ocp, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha)
+    print(f"nominal stage 1 (N = {ocp.N}): {info_nom1['status']}, {info_nom1['iterations']} iterations, "
+          f"{info_nom1['solve_time']:.1f} s, T = {info_nom1['T']:.2f} s")
+    if not info_nom1['success']:
+        # a recovery from a failed nominal means nothing, and a failed run needs no plots
+        finish(f"STOP: nominal failed at N = {ocp.N} ({info_nom1['status']}), no fault solve and no plots")
+    o_nom = fine_ocp()
+    sol_nom = o_nom.solve(s0, s_goal, fault=nominal, margin=alpha,
+                          x_init=resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N))
+    S_nom, U_nom, info_nom = o_nom.extract_sol(sol_nom)
+    print(f"nominal stage 2 (N = {o_nom.N}): {info_nom['status']}, {info_nom['iterations']} iterations, "
+          f"{info_nom['solve_time']:.1f} s, T = {info_nom['T']:.2f} s")
+    chk_nom = check_and_log('nominal', nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
     print(f"nominal (alpha {alpha}): fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
     if not info_nom['success']:
-        # a recovery from a failed nominal means nothing, and a failed run needs no plots
-        finish(f"STOP: nominal failed ({info_nom['status']}), no fault solve and no plots")
+        finish(f"STOP: nominal failed at N = {o_nom.N} ({info_nom['status']}), no fault solve and no plots")
     if not chk_nom['replay_pass']:
-        finish("STOP: the nominal fails the replay check (also after the retry), no fault solve and no plots")
-    N_nom = U_nom.shape[0]                         # ocp.N, or horizon_retry if the nominal needed the retry
+        finish(f"STOP: the nominal (N = {o_nom.N}) fails the replay check, no fault solve and no plots")
+    N_nom = U_nom.shape[0]                         # horizon_retry
     t_nom = np.linspace(0, info_nom['T'], N_nom + 1)
 
     def report(o, sol, info):
@@ -122,7 +141,7 @@ if __name__ == '__main__':
 
     if fault['kind'] == 'none':
         # no fault: show the nominal itself (with its margin box), no second solve
-        report(ocp, sol_nom, info_nom)
+        report(o_nom, sol_nom, info_nom)
         if config['visualization']['plot']:
             plot_results(t_nom, S_nom, U_nom, vehicle, s_goal=s_goal, fault=nominal,
                          box=actuator_box(nominal, alpha),
@@ -135,11 +154,11 @@ if __name__ == '__main__':
     # solve the OCP with the fault
     k_f = int(round(t_frac * N_nom))               # fault node on the nominal grid
     t_f = t_nom[k_f]
-    if k_f == 0 and N_nom == ocp.N:
-        # fault at the start: warm start from the nominal (primal + multipliers)
-        o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, warm=sol_nom)
+    if k_f == 0:
+        # fault at the start: warm start from the stage-1 nominal (primal + multipliers, same N and same s0)
+        o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, warm=sol_nom1)
     else:
-        # fault later (or a nominal on the retry grid): recovery OCP from the nominal state at node k_f,
+        # fault later: recovery OCP from the nominal state at node k_f (N 1000 nominal),
         # guess = nominal tail resampled onto the recovery grid (cold solver)
         s0 = S_nom[k_f].copy()
         x_init_f = resample_guess(S_nom[k_f:], U_nom[k_f:], info_nom['T'] * (N_nom - k_f) / N_nom, ocp.N)

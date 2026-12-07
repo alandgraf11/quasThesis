@@ -233,6 +233,11 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             s_goal = np.tile(s_goal, (self.N + 1, 1))
         assert s0.shape == (self.n_states,)
         assert s_goal.shape == (self.N + 1, self.n_states)
+        # 7 Dec: start quaternion back to |q| = 1. A recovery starts from a nominal node, and RK4 lets |q| drift
+        # (alpha 0.495 nominal at N 200: |q| - 1 = 6.9e-6). The OCP keeps that |q|, the replay renormalises
+        # -> different dynamics, 0.1 m / 3.5 cm gap at touchdown (9 mild delta_1 faults failed the replay on it)
+        s0 = s0.copy()
+        s0[6:10] /= np.linalg.norm(s0[6:10])
 
         if fault is None:
             fault = make_fault(self.vehicle)            # nominal
