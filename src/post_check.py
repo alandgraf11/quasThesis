@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import casadi as ca
 from utils.integrator import rk4_step_ca
+from src.faults import make_fault
 
 
 # columns of the post-check log (one row per OCP solve, appended over all runs)
@@ -34,7 +35,7 @@ class PostCheck():
 
     def _build(self):
         # one replay step = one OCP step of M RK4 sub-steps, q renormalised after each sub-step.
-        # Also the fly-on: single RK4 steps with u_dot = 0 (actuators frozen), chained n_fly times
+        # Also the fly-on after T: single RK4 steps with u_dot = 0, chained n_fly times (replay sets the actuators to 0 first: cut-off)
         veh = self.vehicle
         s = ca.SX.sym('s', veh.n_states)
         u = ca.SX.sym('u', veh.n_u)
@@ -64,16 +65,20 @@ class PostCheck():
 
     def replay(self, S, U, T, fault):
         # returns the replay at the OCP nodes 1 ... N and the fine trajectory (N * M + 1 samples) with its time.
-        # Still above the ground at T (the replay drifts a little from the OCP): fly on with the actuators
-        # frozen (u_dot = 0) until z <= 0, at most fly_on_max seconds; those samples are appended
+        # 7 Dec: still above the ground at T -> engine cut-off at T (Apollo "pad mode"): every actuator off (both
+        # main engines, a stuck one too, and the RCS), the lander falls until z <= 0, at most fly_on_max seconds;
+        # those samples are appended
         N = U.shape[0]
         X_nodes, X_fine = self._sim(N)(S[0], U.T, T / N, fault['lam'], fault['b_f'], fault['flow'])
         nodes = np.array(X_nodes).T
         fine = np.vstack([S[0], np.array(X_fine).T])
         t_fine = np.linspace(0, T, N * self.M + 1)
-        if fine[-1, 2] > self.pc['z_tol']:            # within z_tol of the ground at T: no fly-on (counts as touchdown at T)
+        if fine[-1, 2] > 0:
+            x_cut = fine[-1].copy()
+            x_cut[self.vehicle.i_u] = 0.0              # all actuators off at T
+            off = make_fault(self.vehicle)             # healthy parameters: with u = 0 no thrust, no moment, no fuel flow (a stuck engine's b_f is gone)
             h_fly = self.pc['fly_on_max'] / self.n_fly
-            _, X_fly = self._fly(fine[-1], h_fly, fault['lam'], fault['b_f'], fault['flow'])
+            _, X_fly = self._fly(x_cut, h_fly, off['lam'], off['b_f'], off['flow'])
             X_fly = np.array(X_fly).T
             hit = np.where(X_fly[:, 2] <= 0)[0]
             n = hit[0] + 1 if len(hit) else self.n_fly        # keep up to the first sample below the ground
@@ -104,14 +109,6 @@ class PostCheck():
             td = fine[k - 1] + a * (fine[k] - fine[k - 1])
             t_td = t_fine[k - 1] + a * (t_fine[k] - t_fine[k - 1])
             flight = fine[:k]                          # replay up to touchdown (for the path checks)
-        elif z_end <= self.pc['z_tol']:
-            # 2 Dec: the replay ends just above the ground at T (within z_tol) -> touchdown at T. Without this an OCP
-            # that touches down at v_z = 0 while still braking (T/W > 1) failed on 0.8 mm of integration noise:
-            # the frozen-actuator fly-on climbed away (delta_1 stuck 0.4 at 50 %)
-            touched = True
-            td = fine[-1]
-            t_td = T
-            flight = fine
         else:
             td = fine[-1]
             t_td = np.nan

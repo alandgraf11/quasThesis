@@ -125,8 +125,7 @@ ocp:
 post_check:           # recovery check after every solved OCP (flow of 30 Nov, in quas since 1 Dec)
   substeps: 50        # fine replay: RK4 sub-steps per OCP step (q renormalised after each)
   horizon_retry: 1000 # replay failed -> solve once more with this many steps (guess = coarse solution resampled), replay again; 1000 since 1 Dec (400 still failed for spinning recoveries; the solver build takes about 2 min, only once per run)
-  fly_on_max: 5.0     # replay still above the ground at T: fly on with the actuators frozen until z = 0, at most this long [s]; no touchdown -> fail
-  z_tol: 0.01         # replay at most this far above the ground at T counts as touchdown at T, no fly-on [m] (2 Dec, numerical: OCP touchdowns at v_z = 0 while braking ended 0.8 mm high)
+  fly_on_max: 5.0     # replay still above the ground at T: engine cut-off at T (all actuators off, 7 Dec; replaced the frozen-actuator fly-on and z_tol), free fall until z = 0, at most this long [s] (about 20 m drop); no touchdown -> fail
   # counters (check only): the worst value of every run goes to the log, runs past these thresholds are counted
   gamma_min_deg: 4.8  # glide slope: elevation angle seen from the landing site, outside the landing radius [deg]; a bit under the 5 deg constraint, so only dips between the nodes count
   w_path_max_deg: 27.0  # largest |w| along the flight [deg/s] (= 3 s of full angular acceleration, about 9 deg/s^2)
