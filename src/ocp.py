@@ -5,8 +5,9 @@ from utils.integrator import rk4_step_ca
 from src.faults import make_fault
 
 class OCP_tracking(): # implements a finite horizon OCP with least squares cost (hence tracking)
-    def __init__(self, config, vehicle):
+    def __init__(self, config, vehicle, gates=False):
         self.config = config
+        self.gates = gates          # Apollo gates (nominal OCPs only, 11 Dec); recovery OCPs are built without them
         self.vehicle = vehicle
         self.dynamics = vehicle.f   # rhs as a casadi function from vehicle.ca_model
         self.init_solver()
@@ -117,7 +118,59 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         g = ca.vertcat(g_eq, g_land, g_sink, g_gs)
         lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td']), np.zeros(N - 1)])
         ubg = np.concatenate([np.zeros(g_eq.shape[0]), [1.0, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf), np.full(N - 1, np.inf)])
+
         
+        # ---- Apollo 11 gates, NOMINAL only (11 Dec; tested in wip_gates_10dec/, vault: Trajectory Design) ----
+        #   low gate 500 ft: 2000 ft from the site, v_x 60 fps, v_z -16 fps, tilt 16 deg  -> quadratic rows
+        #   glide path: straight line (range, z) from the low gate to 150 ft above the site -> L1 rows
+        #   below 150 ft: vertical descent v_h 0, v_z -3 fps, switched on smoothly by the altitude -> L1 rows
+        #   touchdown exactly on the site -> L1 rows;  14 deg sun-angle cone from the start to 150 ft -> hard
+        # Each error is divided by its tolerance. L1: slack sg >= |e| (exact where that is cheap).
+        # Quadratic: helper sq = e (one equality row each, keeps the Hessian sparse), cost w * sq^2.
+        # The low-gate node is a parameter (one-hot c_lg, glide-path mask m_gp): the solver is built once.
+        c_lg = ca.SX.sym('c_lg', N + 1)
+        m_gp = ca.SX.sym('m_gp', N + 1)
+        Sq = ca.SX.sym('sq', 0)                          # quadratic low-gate errors (none without gates)
+        Sg = ca.SX.sym('sg', 0)                          # L1 slacks (none without gates)
+        if self.gates:
+            gt = self.config['ocp']['gates']
+            lg, vd, gp = gt['low_gate'], gt['vertical_descent'], gt['glide_path']
+            pick = lambda row: ca.mtimes(row, c_lg)      # value of a 1 x (N+1) row on the low-gate node
+            cos_tilt = 1 - 2 * (S[7, :]**2 + S[8, :]**2)  # cos of the tilt on every node (yaw free)
+            tilt = np.deg2rad(lg['tilt_deg'])
+            e_lg = ca.vertcat((pick(S[2, :]) - lg['z']) / lg['tol']['z'],
+                              (pick(S[0, :] - S_goal[0, :]) + lg['range']) / lg['tol']['range'],   # range = site x - x
+                              (pick(S[3, :]) - lg['vx']) / lg['tol']['vx'],
+                              (pick(S[5, :]) - lg['vz']) / lg['tol']['vz'],
+                              (pick(cos_tilt) - np.cos(tilt)) / (np.sin(tilt) * np.deg2rad(lg['tol']['tilt_deg'])))
+            Sq = ca.SX.sym('sq', e_lg.shape[0])
+            g_q = Sq - e_lg
+            cost += gt['w'] * ca.sumsqr(Sq)
+            # smooth switch on the altitude: s_k = 0.01 at 150 ft, 0.99 at 150 ft - band (tanh: no exp overflow)
+            z_on, h_sw = vd['z'] - vd['band'] / 2, vd['band'] / (2 * np.log(99))
+            s_vd = [0.5 * (1 - ca.tanh((S[2, k] - z_on) / (2 * h_sw))) for k in range(N + 1)]
+            # L1 rows: touchdown (2), vertical descent (2 per node 1 ... N-1; v_x only, y stays 0 in the nominal),
+            # glide path (1 per node after the low gate, faded out by the switch)
+            e_td = ca.vertcat((S[0, N] - S_goal[0, N]) / gt['td_tol'], (S[1, N] - S_goal[1, N]) / gt['td_tol'])
+            e_vd = ca.vertcat(*[ca.vertcat(s_vd[k] * S[3, k] / vd['tol']['vh'],
+                                           s_vd[k] * (S[5, k] - vd['vz']) / vd['tol']['vz']) for k in range(1, N)])
+            e_gp = ca.vertcat(*[m_gp[k] * (1 - s_vd[k]) * (S[2, k] - vd['z'] - (lg['z'] - vd['z'])
+                                * (S_goal[0, k] - S[0, k]) / lg['range']) / gp['tol'] for k in range(1, N)])
+            e_l1 = ca.vertcat(e_td, e_vd, e_gp)
+            Sg = ca.SX.sym('sg', e_l1.shape[0])
+            g_l1 = ca.vertcat(Sg - e_l1, Sg + e_l1)      # both >= 0  ->  sg >= |e|
+            # path rows: each node weighs w * dt / T_ref (whole section at the tolerance costs about w)
+            w_row = np.concatenate([np.full(e_vd.shape[0], vd['w'] / vd['T_ref']), np.full(e_gp.shape[0], gp['w'] / gp['T_ref'])])
+            cost += gt['w'] * ca.sum1(Sg[:2]) + T[0] / N * ca.dot(w_row, Sg[2:])
+            # sun-angle cone (hard), faded out below 150 ft by the switch (near the ground it would pin the
+            # touchdown to the cone tip); the 5 deg glide slope above stays on as for every OCP
+            tan_s = np.tan(np.deg2rad(gt['sun_deg']))
+            g_sun = ca.vertcat(*[S[2, k] - (1 - s_vd[k]) * tan_s * (ca.sqrt((S[0, k] - S_goal[0, k])**2
+                                 + (S[1, k] - S_goal[1, k])**2 + eps**2) - eps) for k in range(1, N)])
+            g = ca.vertcat(g, g_q, g_l1, g_sun)
+            lbg = np.concatenate([lbg, np.zeros(g_q.shape[0]), np.zeros(g_l1.shape[0]), np.zeros(N - 1)])
+            ubg = np.concatenate([ubg, np.zeros(g_q.shape[0]), np.full(g_l1.shape[0], np.inf), np.full(N - 1, np.inf)])
+        # ---- end gates ----
         # elastic OCP (step 3, 3 Dec): the design limit of each actuator may grow by Delta_i >= 0 (share of that limit)
         #   upper, all 5:            u_i <= ub_i (1 + Delta_i)   ->  u_i - ub_i (1 + Delta_i) <= 0
         #   lower, RCS only (lb < 0): u_i >= lb_i (1 + Delta_i)  ->  u_i - lb_i (1 + Delta_i) >= 0   (the engine floor stays)
@@ -171,7 +224,11 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # collecting all decision variables in one vector
         # the vector is called x, because this is the way casadi specifies the 
         # vector of decision variables; don't confuse it with the position x, which is a scalar
-        x = ca.vertcat(ca.vec(S), ca.vec(U), T, Sl)
+        x = ca.vertcat(ca.vec(S), ca.vec(U), T, Sl, Sq, Sg)    # gates: low-gate errors (free sign), L1 slacks (>= 0)
+        lbx = np.concatenate([lbx, np.full(Sq.shape[0], -np.inf), np.zeros(Sg.shape[0])])
+        ubx = np.concatenate([ubx, np.full(Sq.shape[0] + Sg.shape[0], np.inf)])
+        if self.gates:
+            ubx[n_states * np.arange(1, N) + 5] = 0.0             # no climbing on the nominal: v_z <= 0 on nodes 1 ... N-1
         if self.elastic:
             x = ca.vertcat(x, D)                                   # Delta last: the indices of everything else stay
             lbx = np.concatenate([lbx, np.zeros(n_controls)])
@@ -181,6 +238,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         # benefit of specifying them as parameters: solver does not need to be
         # instantiated every time that new parameters are specified
         p = ca.vertcat(s0, ca.vec(S_goal), lam, b_f, flow)
+        if self.gates:
+            p = ca.vertcat(p, c_lg, m_gp)                          # gates: low-gate node and glide-path mask
         if self.elastic:
             p = ca.vertcat(p, ub_el, lb_el)                        # the actuator box of this solve
 
@@ -223,7 +282,14 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         self.lbg = lbg
         self.ubg = ubg
 
-    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None, margin=0.0): # solving the OCP
+    def gate_params(self, k_lg):
+        # gates: one-hot vector of the low-gate node + glide-path mask (nodes after the low gate)
+        c_lg, m_gp = np.zeros(self.N + 1), np.zeros(self.N + 1)
+        c_lg[k_lg] = 1.0
+        m_gp[k_lg + 1:self.N] = 1.0
+        return np.concatenate([c_lg, m_gp])
+
+    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None, margin=0.0, lg_node=None): # solving the OCP
         # faul: dict from src.faults.make_fault; None -> nominal
         # this function is vibe coded; don't worry too much about it, it's mostly ensuring that arrays have the right dimension
         # warm: solution of an earlier solve (e.g. the nominal case) -> warm start with its
@@ -295,6 +361,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         s0[self.vehicle.i_u] = np.clip(s0[self.vehicle.i_u], u_lb, u_ub)
 
         p = np.concatenate([s0, s_goal.ravel(), fault['lam'], fault['b_f'], fault['flow']])
+        if self.gates:
+            if fault['kind'] != 'none':                 # the gates shape the nominal only; a recovery must never be pulled onto them
+                raise ValueError(f"Apollo gates are for the nominal only, got fault '{fault['name']}'")
+            p = np.concatenate([p, self.gate_params(lg_node)])
         if self.elastic:
             p = np.concatenate([p, u_ub, u_lb])
 

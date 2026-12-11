@@ -40,19 +40,21 @@ if __name__ == '__main__':
     fault = make_fault(vehicle, **fault_cfg)
     print(f"fault: {fault['name']}")
 
-    # instantiate the OCP solver
+    # instantiate the OCP solvers: recoveries never get the Apollo gates, the nominal does if they are on (11 Dec)
     ocp = OCP_tracking(config=config, vehicle=vehicle)
+    gated = config['ocp']['gates']['enabled'] and sim['scenario'] == 'high_gate'
+    ocp_nom = OCP_tracking(config=config, vehicle=vehicle, gates=True) if gated else ocp
     alpha = config['ocp']['alpha']
     pc = config['post_check']
     post = PostCheck(config, vehicle)              # replay check + post-check log
     fine = {}                                      # OCP with horizon_retry steps (nominal stage 2 and replay retries), built once
 
-    def fine_ocp():
-        if 'ocp' not in fine:
+    def fine_ocp(gates=False):
+        if gates not in fine:
             cfg_fine = copy.deepcopy(config)
             cfg_fine['ocp']['horizon'] = pc['horizon_retry']
-            fine['ocp'] = OCP_tracking(config=cfg_fine, vehicle=vehicle)
-        return fine['ocp']
+            fine[gates] = OCP_tracking(config=cfg_fine, vehicle=vehicle, gates=gates)
+        return fine[gates]
 
     def check_and_log(stage, flt, tf, o, sol, S, U, info, margin):
         # replay check of one solve (only if IPOPT solved it) and one row in the post-check log;
@@ -107,22 +109,37 @@ if __name__ == '__main__':
     #      At N 200 |q| drifted up to 6.9e-6 (alpha 0.495), at N 1000 about 1e-9; the fault state comes from it
     x_init = apollo_gate_guess(vehicle, s0, hg['gates'], ocp.N) if sim['scenario'] == 'high_gate' else None
     nominal = make_fault(vehicle)                  # kind 'none'
-    sol_nom1 = ocp.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x_init)
-    S_nom1, U_nom1, info_nom1 = ocp.extract_sol(sol_nom1)
-    save_run(pc['runs_dir'], 'nominal', ocp, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha)
-    print(f"nominal stage 1 (N = {ocp.N}): {info_nom1['status']}, {info_nom1['iterations']} iterations, "
+    k_lg1 = None
+    if gated:
+        # low-gate node: from config (picked by hand), else the guess node closest to the low-gate altitude
+        S_guess = x_init[:vehicle.n_states * (ocp_nom.N + 1)].reshape(ocp_nom.N + 1, vehicle.n_states)
+        k_lg1 = config['ocp']['gates']['lg_node']
+        if k_lg1 is None:
+            k_lg1 = int(np.argmin(np.abs(S_guess[:, 2] - config['ocp']['gates']['low_gate']['z'])))
+    sol_nom1 = ocp_nom.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x_init, lg_node=k_lg1)
+    S_nom1, U_nom1, info_nom1 = ocp_nom.extract_sol(sol_nom1)
+    save_run(pc['runs_dir'], 'nominal', ocp_nom, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha)
+    print(f"nominal stage 1 (N = {ocp_nom.N}): {info_nom1['status']}, {info_nom1['iterations']} iterations, "
           f"{info_nom1['solve_time']:.1f} s, T = {info_nom1['T']:.2f} s")
     if not info_nom1['success']:
         # a recovery from a failed nominal means nothing, and a failed run needs no plots
-        finish(f"STOP: nominal failed at N = {ocp.N} ({info_nom1['status']}), no fault solve and no plots")
-    o_nom = fine_ocp()
-    sol_nom = o_nom.solve(s0, s_goal, fault=nominal, margin=alpha,
+        finish(f"STOP: nominal failed at N = {ocp_nom.N} ({info_nom1['status']}), no fault solve and no plots")
+    o_nom = fine_ocp(gates=gated)
+    k_lg = None if k_lg1 is None else int(round(k_lg1 * o_nom.N / ocp_nom.N))   # same low-gate time on the fine grid
+    sol_nom = o_nom.solve(s0, s_goal, fault=nominal, margin=alpha, lg_node=k_lg,
                           x_init=resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N))
     S_nom, U_nom, info_nom = o_nom.extract_sol(sol_nom)
     print(f"nominal stage 2 (N = {o_nom.N}): {info_nom['status']}, {info_nom['iterations']} iterations, "
           f"{info_nom['solve_time']:.1f} s, T = {info_nom['T']:.2f} s")
     chk_nom = check_and_log('nominal', nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
     print(f"nominal (alpha {alpha}): fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
+    if gated:
+        ft = 0.3048
+        tilt_lg = np.rad2deg(np.arccos(np.clip(1 - 2 * (S_nom[k_lg, 7]**2 + S_nom[k_lg, 8]**2), -1, 1)))
+        print(f"low gate (node {k_lg}, t {info_nom['T'] * k_lg / o_nom.N:.1f} s): z {S_nom[k_lg, 2] / ft:.0f} ft ({S_nom[k_lg, 2]:.1f} m), "
+              f"range {(s_goal[0] - S_nom[k_lg, 0]) / ft:.0f} ft ({s_goal[0] - S_nom[k_lg, 0]:.0f} m), "
+              f"v_x {S_nom[k_lg, 3] / ft:.1f} fps, v_z {S_nom[k_lg, 5] / ft:.1f} fps, tilt {tilt_lg:.1f} deg; "
+              f"touchdown {np.hypot(S_nom[-1, 0] - s_goal[0], S_nom[-1, 1] - s_goal[1]):.3f} m from the site")
     if not info_nom['success']:
         finish(f"STOP: nominal failed at N = {o_nom.N} ({info_nom['status']}), no fault solve and no plots")
     if not chk_nom['replay_pass']:
@@ -155,8 +172,13 @@ if __name__ == '__main__':
     k_f = int(round(t_frac * N_nom))               # fault node on the nominal grid
     t_f = t_nom[k_f]
     if k_f == 0:
-        # fault at the start: warm start from the stage-1 nominal (primal + multipliers, same N and same s0)
-        o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, warm=sol_nom1)
+        # fault at the start: warm start from the stage-1 nominal (primal + multipliers, same N and same s0);
+        # with gates the nominal OCP is a different problem (11 Dec) -> cold start from its solution instead
+        if gated:
+            o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac,
+                                                                x_init=resample_guess(S_nom1, U_nom1, info_nom1['T'], ocp.N))
+        else:
+            o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, warm=sol_nom1)
     else:
         # fault later: recovery OCP from the nominal state at node k_f (N 1000 nominal),
         # guess = nominal tail resampled onto the recovery grid (cold solver)

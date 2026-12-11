@@ -121,6 +121,31 @@ ocp:
     v_td: 1.0          # floor near the ground [m/s], so touchdown stays possible (= landing v_z_max)
     w_soft: 1000.0     # SOFT since 1 Dec: L1 penalty per m of violation integral (slack m/s times s); large -> exact where the line can be held. PLACEHOLDER
     slack_max: 5.0     # hard cap: the line may be exceeded by at most this much [m/s] (1 Dec, open question for the 8 Dec meeting)
+  gates:              # Apollo 11 gates, NOMINAL only (11 Dec; tested in wip_gates_10dec/, vault: Trajectory Design). Recovery OCPs never get them
+    enabled: true      # false = nominal without gates (T about 133 s instead of about 207 s)
+    lg_node: null      # low-gate node at horizon steps; null = guess node closest to low_gate z (97 at N 200). Pick by hand per alpha (lowest cost, 10 Dec)
+    w: 10.0            # weight of the gate rows (low gate, touchdown): an error at its tolerance costs about w. PLACEHOLDER
+    low_gate:          # Bennett 1970 p. 10 (premission); QUADRATIC rows (room for the alphas, 10 Dec)
+      z: 152.4         # [m] 500 ft
+      range: 609.6     # [m] 2000 ft to the site
+      vx: 18.288       # [m/s] 60 fps toward the site
+      vz: -4.8768      # [m/s] -16 fps
+      tilt_deg: 16.0   # [deg] off the vertical
+      tol: {z: 15.0, range: 61.0, vx: 3.0, vz: 1.0, tilt_deg: 3.0}   # PLACEHOLDER [m, m, m/s, m/s, deg] = 50 ft, 200 ft, 10 fps, 3 fps
+    vertical_descent:  # below 150 ft: v_h 0, v_z -3 fps (P64 brakes to 150 ft, P65 nulls the rest); L1 rows, switched on by the altitude
+      z: 45.72         # [m] 150 ft: switch 1 % on here ...
+      band: 4.572      # [m] 15 ft: ... and 99 % on at 135 ft (no source for how fast P65 nulls v_h). PLACEHOLDER
+      vz: -0.9144      # [m/s] -3 fps
+      tol: {vh: 0.25, vz: 0.3}  # [m/s] = 0.8 fps (user 11 Dec, sweep 0.1-2 m/s in vault Trajectory Design), 1 fps PLACEHOLDER
+      w: 10.0          # whole descent at the tolerance costs about w. PLACEHOLDER
+      T_ref: 50.0      # [s] Apollo: 150 ft at 3 fps
+    glide_path:        # straight line (range, z) from the low gate to 150 ft above the site, L1 rows
+      tol: 10.0        # [m] 33 ft. PLACEHOLDER
+      w: 10.0          # whole section at the tolerance costs about w. PLACEHOLDER
+      T_ref: 57.0      # [s] Apollo low gate (10:06) -> 150 ft (about 11:04)
+    sun_deg: 14.0      # hard cone: line of sight to the site >= 14 deg from the start to 150 ft (Bennett p. 9: sun angle 13.6 deg max; user 10 Dec)
+    td_tol: 1.0        # [m] touchdown on the site (L1 rows on x_N, y_N), weight w. PLACEHOLDER
+
 
 post_check:           # recovery check after every solved OCP (flow of 30 Nov, in quas since 1 Dec)
   substeps: 50        # fine replay: RK4 sub-steps per OCP step (q renormalised after each)
