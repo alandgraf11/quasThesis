@@ -52,7 +52,7 @@ class PostCheck():
             subs.append(x)
         self._step = ca.Function('step', [s, u, h, lam, b_f, flow], [x, ca.horzcat(*subs)])
         x1 = renorm(rk4_step_ca(f, s, ca.DM.zeros(veh.n_u), h))
-        self.n_fly = 500                        # fly-on steps of fly_on_max / n_fly each (0.01 s at 5 s)
+        self.n_fly = max(1, int(round(self.pc['fly_on_max'] / 0.01)))   # fly-on steps of 0.01 s each (2000 at the 20 s cap)
         self._fly = ca.Function('fly1', [s, h, lam, b_f, flow], [x1, x1]).mapaccum('fly', self.n_fly)
 
     def _sim(self, N):
@@ -66,21 +66,22 @@ class PostCheck():
     def replay(self, S, U, T, fault):
         # returns the replay at the OCP nodes 1 ... N and the fine trajectory (N * M + 1 samples) with its time.
         # 7 Dec: still above the ground at T -> engine cut-off at T (Apollo "pad mode"): every actuator off (both
-        # main engines, a stuck one too, and the RCS), the lander falls until z <= 0, at most fly_on_max seconds;
+        # main engines, a stuck one too, and the RCS), the lander falls until a footpad touches (no gear: z <= 0), at most fly_on_max seconds;
         # those samples are appended
         N = U.shape[0]
         X_nodes, X_fine = self._sim(N)(S[0], U.T, T / N, fault['lam'], fault['b_f'], fault['flow'])
         nodes = np.array(X_nodes).T
         fine = np.vstack([S[0], np.array(X_fine).T])
         t_fine = np.linspace(0, T, N * self.M + 1)
-        if fine[-1, 2] > 0:
+        low = self.vehicle.lowest_pad                  # ground contact: lowest footpad (14 Dec; without gear the CoG)
+        if low(fine[-1:])[0] > 0:
             x_cut = fine[-1].copy()
             x_cut[self.vehicle.i_u] = 0.0              # all actuators off at T
             off = make_fault(self.vehicle)             # healthy parameters: with u = 0 no thrust, no moment, no fuel flow (a stuck engine's b_f is gone)
             h_fly = self.pc['fly_on_max'] / self.n_fly
             _, X_fly = self._fly(x_cut, h_fly, off['lam'], off['b_f'], off['flow'])
             X_fly = np.array(X_fly).T
-            hit = np.where(X_fly[:, 2] <= 0)[0]
+            hit = np.where(low(X_fly) <= 0)[0]
             n = hit[0] + 1 if len(hit) else self.n_fly        # keep up to the first sample below the ground
             fine = np.vstack([fine, X_fly[:n]])
             t_fine = np.concatenate([t_fine, T + h_fly * np.arange(1, n + 1)])
@@ -97,15 +98,16 @@ class PostCheck():
                    err_vel_mps=np.linalg.norm(S[1:, 3:6] - nodes[:, 3:6], axis=1).max(),
                    err_att_deg=np.rad2deg(2 * np.arccos(np.clip(d_att, -1, 1))).max())
 
-        # touchdown = first z <= 0 crossing of the replay (linear interpolation); none (still flying after
-        # the fly-on) -> no touchdown, judged at the last sample and failed
-        z_end = fine[U.shape[0] * self.M, 2]           # replay height at T, before any fly-on
-        below = np.where(fine[1:, 2] <= 0)[0]
+        # touchdown = first crossing of the lowest footpad through the ground (14 Dec; without gear: CoG z <= 0),
+        # linear interpolation; none (still flying after the fly-on) -> no touchdown, judged at the last sample and failed
+        low = self.vehicle.lowest_pad(fine)            # height of the lowest pad above the ground, every sample
+        z_end = low[U.shape[0] * self.M]               # replay pad height at T, before any fly-on
+        below = np.where(low[1:] <= 0)[0]
         touched = len(below) > 0
         if touched:
             k = below[0] + 1
-            dz = fine[k - 1, 2] - fine[k, 2]
-            a = fine[k - 1, 2] / dz if dz != 0 else 1.0
+            dz = low[k - 1] - low[k]
+            a = low[k - 1] / dz if dz != 0 else 1.0
             td = fine[k - 1] + a * (fine[k] - fine[k - 1])
             t_td = t_fine[k - 1] + a * (t_fine[k] - t_fine[k - 1])
             flight = fine[:k]                          # replay up to touchdown (for the path checks)
@@ -117,11 +119,15 @@ class PostCheck():
         # touchdown value / real limit (1 = exactly on the limit)
         q = td[6:10]
         tilt = np.rad2deg(np.arccos(np.clip(1 - 2 * (q[1]**2 + q[2]**2), -1, 1)))   # thrust axis from vertical
+        # v_h, w: magnitudes with landing norm (sheet limits, 14 Dec), else the largest axis
+        nrm = land.get('norm', False)
+        v_h = np.hypot(td[3], td[4]) if nrm else np.abs(td[3:5]).max()
+        w = np.linalg.norm(td[10:13]) if nrm else np.abs(td[10:13]).max()
         ratios = dict(r=np.hypot(td[0] - target[0], td[1] - target[1]) / land['r'],
-                      v_h=np.abs(td[3:5]).max() / land['v_h_max'],
+                      v_h=v_h / land['v_h_max'],
                       v_z=max(-td[5], 0.0) / land['v_z_max'],
                       tilt=tilt / land['tilt_max_deg'],
-                      w=np.rad2deg(np.abs(td[10:13])).max() / land['w_max_deg'])
+                      w=np.rad2deg(w) / land['w_max_deg'])
         worst_key = max(ratios, key=ratios.get)
         rising = bool(td[5] > 1e-6)                    # still going up at touchdown -> fails v_z <= 0
 

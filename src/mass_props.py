@@ -23,6 +23,15 @@ class MassProps():
         self.c_lv = np.polyfit(s, self.lv_tab, deg)
         self.c_J = [np.polyfit(s, self.J_tab[:, i], deg) for i in range(3)]
 
+        # landing gear (14 Dec): footpad bottoms at the fixed LM station x_ground, the CoG moves up with X-bar
+        # -> pads below the CoG by h(m) = (x_bar(m) - x_ground) in = l_v(m) + (gimbal plane -> pad bottoms).
+        # Written through l_v(m), so both come from the same fit and stay consistent
+        gear = config['vehicle'].get('gear')
+        self.gear = gear is not None
+        if self.gear:
+            self.h_off = (x_bar[0] - gear['x_ground']) * IN_TO_M - tab['l_v0']   # gimbal plane above the pad bottoms [m] (2.06 m)
+            self.r_pad = gear['r_pad'] * IN_TO_M                                  # pad centre from the thrust axis [m]
+
     def _poly(self, c, m):
         # Horner scheme; works for floats, numpy arrays and casadi symbols
         s = m / self.m_ref
@@ -34,6 +43,10 @@ class MassProps():
     def l_v(self, m):
         # engine pivot below the CoG [m]
         return self._poly(self.c_lv, m)
+
+    def h_pad(self, m):
+        # footpad bottoms below the CoG along the body z axis [m] (gear only)
+        return self.l_v(m) + self.h_off
 
     def J_diag(self, m):
         # [Ix, Iy, Iz] in quas axes [kg m^2]

@@ -23,6 +23,18 @@ vehicle:
     Iy:    [35212, 33765, 31969, 30571, 28316, 25594, 22907, 20965]           # [kg m^2] (sheet Izz)
     Iz:    [32397, 29501, 26384, 23837, 21929, 19701, 17919, 16804]           # [kg m^2] (sheet Ixx; 23837 at 11190 kg is off the trend)
     l_v0:  0.81        # engine pivot below the CoG at the first row (burn start) [m]; l_v(m) follows the X-bar shift
+  gear:               # landing gear (14 Dec): 4 footpads touch the ground, not the CoG. Delete the block = old CoG ground (z >= 0, touchdown z = 0)
+    # quas body axes = LM axes (Y_E, Z_E, X_E) as in the mass table -> pads at body (+-r, 0, -h(m)) and (0, +-r, -h(m)) (mapping inferred, not stated in a source)
+    x_ground: 72.84    # [in] LM station X_E of the footpad bottoms, legs extended: data book SNA-8-D-027(III) Rev 2 (source3.pdf) pdf p. 33, Fig. 2-10 "GROUND LINE".
+                       #      Checked: News Reference 1971 pdf p. 19 descent stage 10 ft 7 in = 200.0 - 72.84; touchdown paper (sheet source 1) p. 3: CoG 3.62 m above pad bottom
+                       #      -> h(m) = (x_bar(m) - x_ground) in, 2.87 m at 15455 kg ... 3.64 m at 7162 kg
+    r_pad: 167.57      # [in] pad centre from the X_E axis: landing-gear report 19720018253.pdf p. 13 (printed 6). Touchdown paper p. 5: 4.242 m (167.0 in)
+    td_p: 4            # touchdown row (vehicle.py td_z): rounded square through the 4 pads, p-norm of the tilt components; 2 = circle.
+                       #      Lowest pad at most 5.7 cm above the ground at 5.7 deg tilt toward the gap between two legs (circle 12.4 cm, p 6 3.7, p 8 2.7).
+                       #      p 6 and 8 stall IPOPT on the N 1000 nominal (too sharp near the diagonal, 14 Dec); p 4 solves it like the circle (97 it). PLACEHOLDER
+    pad_clear: 0.02    # [m] every pad at least this high on nodes 1 ... N-1 (user 14 Dec): no pad touches before the touchdown node.
+                       #      With >= 0 the stuck-engine recovery touched with a pad 0.5 s before T at 12.6 deg/s and rolled on it (replay: touchdown there, fail). PLACEHOLDER
+    td_eps: 0.005      # smoothing of the touchdown row at level: pads end at most r_pad * td_eps = 2 cm above the ground when level. PLACEHOLDER
   m_dry: 7260         # [kg] = m_dry + m_ascent descent propellant. wrong since dry and ascent from apollo 15 -> different design 
 
 propulsion:
@@ -82,6 +94,7 @@ ocp:
   w_T: 0.0            # cost weight on the mission time T (0 = T only through the cost terms)
   w_m: 0.1            # cost weight on the main-engine propellant used [1/kg] (stage 3d). >= ~0.3 gives the fuel-optimal landing (touches down at the v_z limit); >= 10 makes the OCP use the (uncounted) RCS instead. PLACEHOLDER
   max_iter: 3000      # IPOPT iteration cap (both solvers); iterations, not CPU time -> reproducible. 3000 = standard from 27 Nov (high gate solves in ~190 it; 500 was too tight). PLACEHOLDER: decides how long an unrecoverable run costs
+  print_level: 0      # IPOPT log: 0 = quiet, 5 = one line per iteration (diagnosis only; long logs at N 1000)
   alpha: 0.0          # nominal margin: the nominal OCP may only use the share 1 - alpha of each actuator's range (throttle max, RCS +-); recoveries get the full box. Value open (study later)
   elastic:            # elastic OCP (step 3, 3 Dec, TEST): each actuator's design limit may grow by Delta_i >= 0 (share of its limit), cost sum(Delta) + eps * normal cost
     on: false         # true only for the elastic solve (it adds 5 variables, 8 N rows and 2 x 5 parameters)
@@ -105,20 +118,21 @@ ocp:
   
   q_norm_tol: 1.0e-6  # check only: nodes with | |q| - 1 | above this are counted (no constraint in the OCP)
   Q_pN: 10.0          # cost at touchdown on the landing radius edge (term Q_pN * d^2 / r^2)  PLACEHOLDER
-  landing:            # touchdown tolerance set (stage 1d-0), hard constraints on the last OCP node
-      # PLACEHOLDERS (rough values) except v_z_max -> replace once the success criteria are fixed
-    r: 50.0            # landing radius around the target [m]
-    v_z_max: 1.0       # max sink rate at touchdown [m/s] (Apollo 11: about 0.9 m/s)
-    v_h_max: 0.5       # max horizontal speed, per axis [m/s]
-    tilt_max_deg: 2.0  # max tilt = angle of the thrust axis from vertical (yaw free) [deg]
-    w_max_deg: 1.0     # max angular rate, per axis [deg/s]
+  landing:            # touchdown tolerance set (stage 1d-0), hard constraints on the last OCP node (= first footpad contact)
+      # 14 Dec: v_z, v_h, tilt, w from the supervisor sheet (studies/Lundar_Lander.xlsx, tab "Adapted LM - Two Main Engines"); r still a PLACEHOLDER
+    r: 50.0            # landing radius around the target [m] PLACEHOLDER
+    v_z_max: 1.2       # max sink rate at touchdown [m/s]: sheet D32 "Target descent rate" (source 5, p. 4); was 1.0
+    v_h_max: 1.2       # max horizontal speed [m/s]: sheet D34 "Design horizontal touch down velocity" < 1.2 (source 6, p. 3f); was 0.5 per axis
+    tilt_max_deg: 6.0  # max tilt = angle of the thrust axis from vertical (yaw free) [deg]: sheet D36 "Touchdown angle" < 6 (source 6, p. 25); was 2
+    w_max_deg: 2.0     # max angular rate [deg/s]: sheet D35 "Combined angular rate upon touchdown" < 2 (source 6, p. 25); was 1 per axis
+    norm: true         # true: v_h and w are magnitudes |v_h|, |w| (sheet: horizontal velocity, combined rate); false/missing: per axis (runs before 14 Dec)
   backoff: 0.05       # the OCP uses all 'landing' limits (r, v_z_max, v_h_max, tilt_max_deg, w_max_deg) times (1 - backoff); the replay check judges against the full values
   glide_slope:        # z >= tan(gamma) * horizontal distance to the site, nodes 1 ... N-1 (cone with its tip at the site)
     gamma_deg: 5.0     # [deg] chosen 1 Dec (14 pushed the alpha 0.5 nominal into T_max; Apollo about 16, high gate itself at 15.4)
     eps: 1.0           # [m] smooths the distance at the site
   sink_rate:          # sink-rate limit (Apollo abort line): -v_z <= v_td + z / T_ti at nodes 1 ... N-1
     T_ti: 20.0         # min time to impact at the current sink rate [s] (Apollo 1972, Fig. 19: about 20-23 s)
-    v_td: 1.0          # floor near the ground [m/s], so touchdown stays possible (= landing v_z_max)
+    v_td: 1.2          # floor near the ground [m/s], so touchdown stays possible (= landing v_z_max; 1.2 since 14 Dec, was 1.0)
     w_soft: 1000.0     # SOFT since 1 Dec: L1 penalty per m of violation integral (slack m/s times s); large -> exact where the line can be held. PLACEHOLDER
     slack_max: 5.0     # hard cap: the line may be exceeded by at most this much [m/s] (1 Dec, open question for the 8 Dec meeting)
   gates:              # Apollo 11 gates, NOMINAL only (11 Dec; tested in wip_gates_10dec/, vault: Trajectory Design). Recovery OCPs never get them
@@ -150,7 +164,8 @@ ocp:
 post_check:           # recovery check after every solved OCP (flow of 30 Nov, in quas since 1 Dec)
   substeps: 50        # fine replay: RK4 sub-steps per OCP step (q renormalised after each)
   horizon_retry: 1000 # replay failed -> solve once more with this many steps (guess = coarse solution resampled), replay again; 1000 since 1 Dec (400 still failed for spinning recoveries; the solver build takes about 1-2 min, only once per run). Since 7 Dec also the horizon of the nominal (stage 2 in main_ocp.py)
-  fly_on_max: 5.0     # replay still above the ground at T: engine cut-off at T (all actuators off, 7 Dec; replaced the frozen-actuator fly-on and z_tol), free fall until z = 0, at most this long [s] (about 20 m drop); no touchdown -> fail
+  fly_on_max: 20.0    # replay still above the ground at T: engine cut-off at T (all actuators off, 7 Dec; replaced the frozen-actuator fly-on and z_tol), free fall until the first footpad touches.
+                      #   Cut-off + fall to touchdown backed by the supervisor (14 Dec); this is only a practical cap so the replay can't run forever [s] (was 5, about 20 m; 20 s = 324 m from rest); no touchdown -> fail
   # counters (check only): the worst value of every run goes to the log, runs past these thresholds are counted
   gamma_min_deg: 4.8  # glide slope: elevation angle seen from the landing site, outside the landing radius [deg]; a bit under the 5 deg constraint, so only dips between the nodes count
   w_path_max_deg: 27.0  # largest |w| along the flight [deg/s] (= 3 s of full angular acceleration, about 9 deg/s^2)

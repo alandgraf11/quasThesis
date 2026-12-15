@@ -1,4 +1,6 @@
 import numpy as np
+import yaml
+from src.failures import n_gear_rows, n_land_rows
 
 ACT = ['d1', 'd2', 'mx', 'my', 'mz']     # actuator names, in the order of u
 
@@ -47,11 +49,14 @@ def margins(d, run_id, log_row, tol, act_tol):
         row[f'{a}_rate_peak'] = np.max(r)
         row[f'{a}_at_rate'] = np.mean(r >= 1 - tol)
 
-    # sink-rate line: g rows after the dynamics/initial rows and the 2 landing rows (order in ocp.py)
+    # sink-rate line: g rows after the dynamics/initial rows and the 2 landing rows (order in ocp.py);
+    # behind them glide slope (N - 1 rows) and, with landing gear, the gear rows (14 Dec)
     g, lam_g = d['g'], d['lam_g']
-    n_eq = len(g) - 2 - 2 * (N - 1)
+    cfg = yaml.safe_load(str(d['config']))
+    n_land = n_land_rows(cfg)                      # 2, or 4 with v_h and w as magnitude rows (14 Dec)
+    n_eq = len(g) - n_gear_rows(cfg, N) - n_land - 2 * (N - 1)
     sl, cap = d['sink_slack'], d['ubx'][-1]        # last x entries = sink slack, its upper bound = the cap
-    row['sink_active'] = np.mean(np.abs(lam_g[n_eq + 2:n_eq + 1 + N]) > act_tol)
+    row['sink_active'] = np.mean(np.abs(lam_g[n_eq + n_land:n_eq + n_land + N - 1]) > act_tol)
     row['sink_violated'] = np.mean(sl > 1e-6)      # 1e-6 m/s: IPOPT's zero (slack of a held line is ~ -1e-8)
     row['sink_slack_max'] = max(np.max(sl), 0.0)
     row['sink_at_cap'] = np.mean(sl >= cap * (1 - tol))
@@ -59,7 +64,11 @@ def margins(d, run_id, log_row, tol, act_tol):
     # landing set: radius and tilt are g rows, v_h, v_z, w are bounds on the last node
     row['land_r'] = int(abs(lam_g[n_eq]) > act_tol)
     row['land_tilt'] = int(abs(lam_g[n_eq + 1]) > act_tol)
-    row['land_vh'] = int(np.any(np.abs(lamS[N, 3:5]) > act_tol))
+    if n_land == 4:                                # v_h, w: magnitude rows after radius and tilt
+        row['land_vh'] = int(abs(lam_g[n_eq + 2]) > act_tol)
+        row['land_w'] = int(abs(lam_g[n_eq + 3]) > act_tol)
+    else:                                          # per-axis bounds on the last node
+        row['land_vh'] = int(np.any(np.abs(lamS[N, 3:5]) > act_tol))
+        row['land_w'] = int(np.any(np.abs(lamS[N, 10:13]) > act_tol))
     row['land_vz'] = int(abs(lamS[N, 5]) > act_tol)
-    row['land_w'] = int(np.any(np.abs(lamS[N, 10:13]) > act_tol))
     return row

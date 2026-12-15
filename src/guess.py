@@ -10,7 +10,11 @@ def apollo_gate_guess(vehicle, s0, gates, N):
     # returns x_init = [S (N+1 nodes), u_dot (N steps), T (N copies)] as OCP_tracking.solve expects it
     t_g = np.concatenate([[0.0], gates['t']])
     X = CubicHermiteSpline(t_g, np.concatenate([[s0[0]], gates['x']]), np.concatenate([[s0[3]], gates['vx']]))
-    Z = CubicHermiteSpline(t_g, np.concatenate([[s0[2]], gates['z']]), np.concatenate([[s0[5]], gates['vz']]))
+    z_g = np.array(gates['z'], dtype=float)
+    if vehicle.gear:
+        z_g[-1] += vehicle.mp.h_pad(s0[vehicle.i_m])   # landing gear (14 Dec): touchdown with the pads on the ground, CoG this high
+                                                       # (h at the start mass: the guess need not be exact; the CoG rises a little as fuel burns)
+    Z = CubicHermiteSpline(t_g, np.concatenate([[s0[2]], z_g]), np.concatenate([[s0[5]], gates['vz']]))
     T = t_g[-1]                                    # guess for the flight time = time of the last gate
     t = np.linspace(0, T, N + 1)
     dt = t[1] - t[0]

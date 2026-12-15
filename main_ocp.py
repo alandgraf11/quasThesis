@@ -96,6 +96,8 @@ if __name__ == '__main__':
     def finish(msg=None):
         # end of the run: running counts of the post-check log, the log plot if switched on, then exit
         c = post.counts()
+        if c is None:                                # no replay logged yet (e.g. the nominal fails in a fresh folder, 14 Dec)
+            raise SystemExit(msg if msg else 0)
         print(f"post-check log ({pc['log']}): {c['n']} replays so far, {c['n_fail']} failed the landing limits, "
               f"{c['n_gamma']} below the glide slope {pc['gamma_min_deg']} deg, {c['n_w']} above |w| {pc['w_path_max_deg']} deg/s")
         if config['visualization']['post_check_log']:
@@ -116,21 +118,36 @@ if __name__ == '__main__':
         k_lg1 = config['ocp']['gates']['lg_node']
         if k_lg1 is None:
             k_lg1 = int(np.argmin(np.abs(S_guess[:, 2] - config['ocp']['gates']['low_gate']['z'])))
-    sol_nom1 = ocp_nom.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x_init, lg_node=k_lg1)
-    S_nom1, U_nom1, info_nom1 = ocp_nom.extract_sol(sol_nom1)
+    def solve_nominal(o, x0, k):
+        # 14 Dec: with gear, the touchdown row is solved as the circle first (td_beta 0, smooth) and then re-solved
+        # warm as the rounded square (td_beta 1). Cold, the square stalled IPOPT (alpha 0.2 N 1000: 687 it, circle
+        # then square warm: 92 + 24 it). info gets the iterations / time of both solves
+        if not vehicle.gear:
+            sol = o.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x0, lg_node=k)
+            return (sol,) + tuple(o.extract_sol(sol)) + ('',)
+        sol_c = o.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x0, lg_node=k, td_beta=0.0)
+        S_c, U_c, info_c = o.extract_sol(sol_c)
+        if not info_c['success']:
+            return sol_c, S_c, U_c, info_c, ' (circle failed, square not tried)'
+        sol = o.solve(s0, s_goal, fault=nominal, margin=alpha, warm=sol_c, lg_node=k, td_beta=1.0)
+        S, U, info = o.extract_sol(sol)
+        note = (f" (circle {info_c['iterations']} it {info_c['solve_time']:.1f} s, "
+                f"square warm {info['iterations']} it {info['solve_time']:.1f} s)")
+        info['iterations'] += info_c['iterations']; info['solve_time'] += info_c['solve_time']
+        return sol, S, U, info, note
+
+    sol_nom1, S_nom1, U_nom1, info_nom1, note1 = solve_nominal(ocp_nom, x_init, k_lg1)
     save_run(pc['runs_dir'], 'nominal', ocp_nom, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha)
     print(f"nominal stage 1 (N = {ocp_nom.N}): {info_nom1['status']}, {info_nom1['iterations']} iterations, "
-          f"{info_nom1['solve_time']:.1f} s, T = {info_nom1['T']:.2f} s")
+          f"{info_nom1['solve_time']:.1f} s, T = {info_nom1['T']:.2f} s{note1}")
     if not info_nom1['success']:
         # a recovery from a failed nominal means nothing, and a failed run needs no plots
         finish(f"STOP: nominal failed at N = {ocp_nom.N} ({info_nom1['status']}), no fault solve and no plots")
     o_nom = fine_ocp(gates=gated)
     k_lg = None if k_lg1 is None else int(round(k_lg1 * o_nom.N / ocp_nom.N))   # same low-gate time on the fine grid
-    sol_nom = o_nom.solve(s0, s_goal, fault=nominal, margin=alpha, lg_node=k_lg,
-                          x_init=resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N))
-    S_nom, U_nom, info_nom = o_nom.extract_sol(sol_nom)
+    sol_nom, S_nom, U_nom, info_nom, note2 = solve_nominal(o_nom, resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N), k_lg)
     print(f"nominal stage 2 (N = {o_nom.N}): {info_nom['status']}, {info_nom['iterations']} iterations, "
-          f"{info_nom['solve_time']:.1f} s, T = {info_nom['T']:.2f} s")
+          f"{info_nom['solve_time']:.1f} s, T = {info_nom['T']:.2f} s{note2}")
     chk_nom = check_and_log('nominal', nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
     print(f"nominal (alpha {alpha}): fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
     if gated:

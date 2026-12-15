@@ -2,7 +2,7 @@ import numpy as np
 from src.acs import acs_corners
 
 SN = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'qw', 'qx', 'qy', 'qz', 'wx', 'wy', 'wz', 'd1', 'd2', 'mx', 'my', 'mz', 'm']   # state names
-GROUPS = ['initial', 'dynamics', 'landing_r', 'landing_tilt', 'sink', 'glide']   # constraint groups of a failed run
+GROUPS = ['initial', 'dynamics', 'landing_r', 'landing_tilt', 'landing_vh', 'landing_w', 'sink', 'glide', 'ground']   # constraint groups of a failed run
 VIOL_TOL = 1e-6     # a row counts as violated above this (raw, in its own unit)
 
 # columns of results/failures.csv (one row per not-recovered case, written by analyze_runs.py)
@@ -10,6 +10,16 @@ FAIL_FIELDS = (['run_id', 'fail', 'stage', 'fault', 'alpha', 't_frac', 'N', 'sta
                 'worst_group', 'worst_row', 'worst_node', 'worst_s']
                + [f'{g}_{c}' for g in GROUPS for c in ('s', 'row', 'node', 'raw')]
                + ['replay_worst_key', 'replay_worst_ratio'])
+
+
+def n_gear_rows(config, N):
+    # landing-gear rows at the end of g (ocp.py, 14 Dec): 4 pad rows on nodes 1 ... N-1 + the touchdown row; 0 without gear
+    return 4 * (N - 1) + 1 if config['vehicle'].get('gear') is not None else 0
+
+
+def n_land_rows(config):
+    # landing rows after the dynamics (ocp.py): radius, tilt; with landing norm (14 Dec) also |v_h| and |w|
+    return 4 if config['ocp']['landing'].get('norm', False) else 2
 
 
 def rot(q):
@@ -96,8 +106,17 @@ def failure_row(d, run_id, vehicle, config):
             best[gr] = (sec, row, node, raw)
 
     n_eq = ns + N * (ns + 1) - 1                                          # initial + dynamics rows + T copies (order in ocp.py)
+    i_gear = len(g) - n_gear_rows(config, N)                              # landing-gear rows: the last ones
+    n_land = n_land_rows(config)                                          # landing rows: r, tilt (+ v_h, w as magnitudes)
+    land_b = {k: v * (1 - config['ocp']['backoff']) for k, v in config['ocp']['landing'].items() if k != 'norm'}   # limits the OCP aims at
     for i in np.where(np.maximum(lbg - g, g - ubg) > VIOL_TOL)[0]:
-        if i < ns:                                                        # initial state: g = S_0 - s0
+        if i >= i_gear:                                                   # pad k (nodes 1 ... N-1, 4 each) >= 0, last row: touchdown = 0
+            k = (i - i_gear) // 4 + 1 if i < len(g) - 1 else N
+            a, _ = cap.at(S[k], k)
+            e = lbg[i] - g[i] if g[i] < lbg[i] else ubg[i] - g[i]         # > 0: pad below the ground; < 0: touchdown row above it
+            acc = np.max(np.sign(e) * a[:, 2])
+            keep('ground', np.sqrt(2 * abs(e) * inv(acc)), 'pad' if k < N else 'touchdown', k, e)
+        elif i < ns:                                                      # initial state: g = S_0 - s0
             keep('initial', time_to_close(g[i], i, S[0], 0, cap, u_dot_max, mdot_cap), SN[i], 0, g[i])
         elif i < n_eq:                                                    # dynamics: g = S_k+1 - F(S_k), then T_k+1 - T_k
             k, r = divmod(i - ns, ns + 1)
@@ -113,12 +132,20 @@ def failure_row(d, run_id, vehicle, config):
             _, al = cap.at(S[N], N)
             excess = 2 * np.arcsin(np.sqrt(min(g[i], 1.0))) - 2 * np.arcsin(np.sqrt(ubg[i]))
             keep('landing_tilt', np.sqrt(2 * excess * inv(np.max(np.abs(al[:, :2])))), 'tilt', N, excess)
-        elif i < n_eq + 1 + N:                                            # sink line, node k: v_z + z / T_ti + slack >= -v_td
-            k = i - n_eq - 1
+        elif i == n_eq + 2 and n_land == 4:                               # landing v_h (norm): |v_h|^2 / v_h_max^2 <= 1
+            a, _ = cap.at(S[N], N)
+            excess = land_b['v_h_max'] * (np.sqrt(g[i]) - 1)
+            keep('landing_vh', excess * inv(np.max(np.linalg.norm(a[:, :2], axis=1))), 'v_h', N, excess)
+        elif i == n_eq + 3 and n_land == 4:                               # landing w (norm): |w|^2 / w_max^2 <= 1
+            _, al = cap.at(S[N], N)
+            excess = np.deg2rad(land_b['w_max_deg']) * (np.sqrt(g[i]) - 1)
+            keep('landing_w', excess * inv(np.max(np.linalg.norm(al, axis=1))), 'w', N, excess)
+        elif i < n_eq + n_land + N - 1:                                   # sink line, node k: v_z + z / T_ti + slack >= -v_td
+            k = i - n_eq - n_land + 1
             a, _ = cap.at(S[k], k)
             keep('sink', (lbg[i] - g[i]) * inv(np.max(a[:, 2])), 'v_z', k, lbg[i] - g[i])
         else:                                                             # glide slope, node k: z - tan(gamma) d >= 0
-            k = i - n_eq - N
+            k = i - n_eq - n_land - N + 2
             a, _ = cap.at(S[k], k)
             keep('glide', np.sqrt(2 * (lbg[i] - g[i]) * inv(np.max(a[:, 2]))), 'z', k, lbg[i] - g[i])
 

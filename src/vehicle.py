@@ -25,7 +25,12 @@ class Vehicle():
             raise ValueError(f"unknown mass_model '{self.mass_model}' (snapshot | table)")
         if self.mass_model == 'table':
             self.mass = snap.get('m_start', snap['mass'])   # start mass of the run (may lie above the snapshot's table mass)
-        self.mp = MassProps(config)               # fits l_v(m), J(m) (used with 'table')
+        self.mp = MassProps(config)               # fits l_v(m), J(m) (used with 'table'), footpad depth h(m) (gear)
+        self.gear = self.mp.gear                  # landing gear (14 Dec): ground contact on the 4 footpads, else on the CoG
+        self.td_eps = config['vehicle']['gear']['td_eps'] if self.gear else 0.0
+        self.td_p = config['vehicle']['gear'].get('td_p', 2) if self.gear else 2   # 2 = the circle (runs before the change, 14 Dec)
+        if self.td_p % 2:
+            raise ValueError(f"vehicle gear td_p must be even (got {self.td_p})")
         self.m_dry = config['vehicle']['m_dry']   # kg, no descent propellant left
 
         # B from stage 1a at the snapshot: tau = B @ u (with 'table' the model rebuilds B from l_v(m))
@@ -152,3 +157,38 @@ class Vehicle():
         flow_nom = ca.DM([1, 1, 0])
         self.f = ca.Function('f', [s, u_dot], [self.f_fault(s, u_dot, ones, zeros, flow_nom)])
         self.tau_func = ca.Function('tau', [s], [self.tau_fault(s, ones, zeros)])
+
+        # ----------- ground contact (landing gear, 14 Dec) -----------
+        # footpad i at body r_i = (+-r, 0, -h(m)) or (0, +-r, -h(m)) -> world height z + (R r_i)_z,
+        # (R r_i)_z = +-r R[2,0] (or R[2,1]) - h R[2,2]. The pads stay fixed to the structure, the CoG moves with m.
+        # pad_z: the 4 pad heights (exact, for the path rows and the replay)
+        # td_z: smooth stand-in for the lowest pad (the touchdown row; the exact min of 4 pads has kinks where
+        #       the lowest pad changes, IPOPT needs smooth rows). Exact: z_c - r max(|a|, |b|), a = R[2,0], b = R[2,1].
+        #       Rounded square (14 Dec, replaced the circle sqrt(a^2 + b^2)): max(|a|, |b|) ~ (a^p + b^p + eps^p)^(1/p),
+        #       p = td_p (even). Always >= the true max -> td_z is never above the lowest pad (no pad below the
+        #       ground at touchdown); at most r ((2^(1/p) - 1) max + eps) below it: exact toward a leg,
+        #       worst toward the gap between two legs: p 4 -> 5.7 cm at 5.7 deg tilt (circle: 12.4 cm); 2 cm level (eps).
+        #       p 6 / 8 would be closer but stall IPOPT on the N 1000 nominal (14 Dec)
+        # without gear: both are the CoG height z (old model)
+        if self.gear:
+            h, r = self.mp.h_pad(m), self.mp.r_pad
+            z_c = p[2] - h * R[2, 2]                    # height of the pad plane's centre
+            pads = ca.vertcat(z_c + r * R[2, 0], z_c - r * R[2, 0], z_c + r * R[2, 1], z_c - r * R[2, 1])
+            # written as eps (|a/eps|^p + |b/eps|^p + 1)^(1/p): same value, but the inner sum is >= 1, so no powers of
+            # ~1e-19 near level (eps^p directly made the N 1000 KKT system ill-conditioned: IPOPT stalled, 9 GB, 14 Dec)
+            P, e = self.td_p, self.td_eps
+            ring = z_c - r * e * (((R[2, 0] / e)**2)**(P // 2) + ((R[2, 1] / e)**2)**(P // 2) + 1)**(1.0 / P)
+            circ = z_c - r * e * ((R[2, 0] / e)**2 + (R[2, 1] / e)**2 + 1)**0.5
+        else:
+            pads, ring, circ = p[2], p[2], p[2]
+        self.pad_z = ca.Function('pad_z', [s], [pads])
+        self.td_z = ca.Function('td_z', [s], [ring])
+        # td_blend (14 Dec): (1 - beta) circle + beta rounded square. The OCP solves with beta 0 (the circle: smooth,
+        # converges like no gear) and re-solves warm with beta 1 (the square). Cold, the square stalled IPOPT when an
+        # iterate passed through near-level tilt (curvature 0 at level, peak within ~eps of tilt): alpha 0.2 687 it vs 92
+        beta = ca.SX.sym('beta')
+        self.td_blend = ca.Function('td_blend', [s, beta], [(1 - beta) * circ + beta * ring])
+
+    def lowest_pad(self, X):
+        # lowest ground-contact point (lowest pad, or the CoG without gear) of every row of X (n x 19) [m], numpy
+        return np.array(self.pad_z.map(X.shape[0])(np.asarray(X).T)).min(axis=0)

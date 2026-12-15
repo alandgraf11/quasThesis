@@ -10,7 +10,7 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         self.gates = gates          # Apollo gates (nominal OCPs only, 11 Dec); recovery OCPs are built without them
         self.vehicle = vehicle
         self.dynamics = vehicle.f   # rhs as a casadi function from vehicle.ca_model
-        self.init_solver()
+        self.init_solver(config["ocp"].get("print_level", 0))   # 5 = full IPOPT iteration log (config ocp.print_level, 14 Dec)
 
     def init_solver(self, print_level=0):
         
@@ -94,6 +94,14 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         cost += Q_pN * d2_N                             # incentive to land at the centre (Q_pN at the radius edge)                           # incentive to land at the centre
         tilt_max = np.deg2rad(land['tilt_max_deg'])
         g_land = ca.vertcat(d2_N, S[7, N]**2 + S[8, N]**2)
+        # 14 Dec (sheet limits): v_h and w as magnitudes -> two more rows, scaled to 1 at the limit
+        #   (v_x^2 + v_y^2) / v_h_max^2 <= 1,  |w|^2 / w_max^2 <= 1   (else per-axis bounds on the last node, below)
+        self.land_norm = bool(land.get('norm', False))
+        w_max = np.deg2rad(land['w_max_deg'])
+        if self.land_norm:
+            g_land = ca.vertcat(g_land, (S[3, N]**2 + S[4, N]**2) / land['v_h_max']**2,
+                                ca.sumsqr(S[10:13, N]) / w_max**2)
+        n_land = g_land.shape[0]
 
         # sink-rate limit (Apollo abort line) at nodes 1 ... N-1:
         #   -v_z <= v_td + z / T_ti   ->   v_z + z / T_ti >= -v_td   (linear in the state)
@@ -116,8 +124,9 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
                             for k in range(1, N)])
 
         g = ca.vertcat(g_eq, g_land, g_sink, g_gs)
-        lbg = np.concatenate([np.zeros(g_eq.shape[0]), [-np.inf, -np.inf], np.full(N - 1, -sink['v_td']), np.zeros(N - 1)])
-        ubg = np.concatenate([np.zeros(g_eq.shape[0]), [1.0, np.sin(tilt_max / 2)**2], np.full(N - 1, np.inf), np.full(N - 1, np.inf)])
+        ub_land = [1.0, np.sin(tilt_max / 2)**2] + [1.0] * (n_land - 2)
+        lbg = np.concatenate([np.zeros(g_eq.shape[0]), np.full(n_land, -np.inf), np.full(N - 1, -sink['v_td']), np.zeros(N - 1)])
+        ubg = np.concatenate([np.zeros(g_eq.shape[0]), ub_land, np.full(N - 1, np.inf), np.full(N - 1, np.inf)])
 
         
         # ---- Apollo 11 gates, NOMINAL only (11 Dec; tested in wip_gates_10dec/, vault: Trajectory Design) ----
@@ -195,10 +204,27 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             cost = ca.sum1(D) + el['eps'] * cost
             self.d_max = el['d_max']
 
+        # landing gear (14 Dec): the ground is touched by the 4 footpads, not by the CoG (vehicle.pad_z, td_z)
+        #   nodes 1 ... N-1: every pad above the ground, pad_z >= pad_clear (4 rows per node; 2 cm since 14 Dec: with >= 0
+        #   the OCP touched a pad down before T and rolled on it, which the replay rightly counts as the touchdown)
+        #   node N: touchdown, lowest point of the pad circle on the ground, td_z = 0 (replaces z_N = 0; it already
+        #   keeps all 4 pads >= 0, so no pad rows on node N: duplicate rows made IPOPT stall, 26 Nov)
+        #   rows LAST in g (failures.py finds them there). Without gear: the old z >= 0, z_N = 0 below
+        self.n_gear = 0
+        if self.vehicle.gear:
+            g_pad = ca.vertcat(*[self.vehicle.pad_z(S[:, k]) for k in range(1, N)])
+            td_beta = ca.SX.sym('td_beta')               # 0 circle, 1 rounded square (parameter, last in p; 14 Dec)
+            g_td = self.vehicle.td_blend(S[:, N], td_beta)
+            g = ca.vertcat(g, g_pad, g_td)
+            clear = self.config['vehicle']['gear'].get('pad_clear', 0.0)
+            lbg = np.concatenate([lbg, np.full(g_pad.shape[0], clear), [0.0]])
+            ubg = np.concatenate([ubg, np.full(g_pad.shape[0], np.inf), [0.0]])
+            self.n_gear = g_pad.shape[0] + 1
+
         # constraints on decision variables (states and controls) -> lbx and ubx
         s_lb = np.full(n_states, -np.inf)
         s_ub = np.full(n_states, np.inf)
-        s_lb[2] = 0.0                      # ground: z >= 0
+        s_lb[2] = 0.0                      # ground: z >= 0 (CoG; with gear implied by the pad rows, kept as a cheap bound)
         s_lb[self.vehicle.i_u] = self.vehicle.u_lb      # actuators stay inside U
         s_ub[self.vehicle.i_u] = self.vehicle.u_ub
         if self.vehicle.mass_model == 'table':
@@ -210,15 +236,16 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
 
         # touchdown bounds on the last node (stage 1d-0); state order [p, v, q, w, u]
         i_N = n_states * N                  # index where the last state starts in x
-        w_max = np.deg2rad(land['w_max_deg'])
-        lbx[i_N + 2] = 0.0                  # z_N = 0: on the ground
-        ubx[i_N + 2] = 0.0
-        lbx[i_N + 3:i_N + 5] = -land['v_h_max']    # |v_x|, |v_y| <= v_h_max
-        ubx[i_N + 3:i_N + 5] = land['v_h_max']
+        if not self.vehicle.gear:
+            lbx[i_N + 2] = 0.0              # z_N = 0: on the ground (with gear: touchdown row td_z = 0 above)
+            ubx[i_N + 2] = 0.0
         lbx[i_N + 5] = -land['v_z_max']     # -v_z_max <= v_z <= 0: sinking slowly
         ubx[i_N + 5] = 0.0
-        lbx[i_N + 10:i_N + 13] = -w_max     # |w_x|, |w_y|, |w_z| <= w_max
-        ubx[i_N + 10:i_N + 13] = w_max
+        if not self.land_norm:              # per axis (runs before 14 Dec); with norm: rows in g_land
+            lbx[i_N + 3:i_N + 5] = -land['v_h_max']    # |v_x|, |v_y| <= v_h_max
+            ubx[i_N + 3:i_N + 5] = land['v_h_max']
+            lbx[i_N + 10:i_N + 13] = -w_max     # |w_x|, |w_y|, |w_z| <= w_max
+            ubx[i_N + 10:i_N + 13] = w_max
 
 
         # collecting all decision variables in one vector
@@ -242,6 +269,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             p = ca.vertcat(p, c_lg, m_gp)                          # gates: low-gate node and glide-path mask
         if self.elastic:
             p = ca.vertcat(p, ub_el, lb_el)                        # the actuator box of this solve
+        if self.vehicle.gear:
+            p = ca.vertcat(p, td_beta)                             # touchdown row blend circle -> square (14 Dec)
 
         # setting up the nlp
         nlp = {'x': x,          # decision variables
@@ -289,7 +318,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         m_gp[k_lg + 1:self.N] = 1.0
         return np.concatenate([c_lg, m_gp])
 
-    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None, margin=0.0, lg_node=None): # solving the OCP
+    def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None, margin=0.0, lg_node=None,
+              td_beta=1.0): # solving the OCP; td_beta: touchdown row 0 circle ... 1 rounded square (gear only)
         # faul: dict from src.faults.make_fault; None -> nominal
         # this function is vibe coded; don't worry too much about it, it's mostly ensuring that arrays have the right dimension
         # warm: solution of an earlier solve (e.g. the nominal case) -> warm start with its
@@ -367,6 +397,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
             p = np.concatenate([p, self.gate_params(lg_node)])
         if self.elastic:
             p = np.concatenate([p, u_ub, u_lb])
+        if self.vehicle.gear:
+            p = np.concatenate([p, [td_beta]])
 
         if warm is not None:
             # warm start: everything from the earlier solution, solved by the warm-start solver
