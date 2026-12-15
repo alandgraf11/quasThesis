@@ -29,5 +29,7 @@ def save_run(runs_dir, stage, o, sol, S, U, info, fault, **meta):
         fault_lam=fault['lam'], fault_b_f=fault['b_f'], fault_u_dot_max=fault['u_dot_max'],
         fault_u_lb=fault['u_lb'], fault_u_ub=fault['u_ub'],
         # t_frac, alpha, margin, ... from main_ocp; the whole config as text
+        # recoveries also get nominal_run (run id of the stage-2 nominal), fault_node (node on its grid: the
+        # recovery starts at its S[fault_node]) and t_fault [s]; nominals '' / -1 / nan (14 Dec)
         **meta, config=yaml.safe_dump(o.config))
     return run_id

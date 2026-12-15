@@ -1,4 +1,5 @@
 import copy
+from pathlib import Path
 import yaml
 import numpy as np
 from src.vehicle import Vehicle
@@ -7,7 +8,7 @@ from src.faults import make_fault
 from src.guess import apollo_gate_guess, resample_guess
 from src.post_check import PostCheck
 from src.run_store import save_run
-from utils.animation import visualize_3d
+from utils.player3d import write_player     # 3D player (14 Dec): run npz -> html in the browser
 from utils.plotting import plot_results, actuator_box, plot_post_check_log
 
 
@@ -56,10 +57,16 @@ if __name__ == '__main__':
             fine[gates] = OCP_tracking(config=cfg_fine, vehicle=vehicle, gates=gates)
         return fine[gates]
 
-    def check_and_log(stage, flt, tf, o, sol, S, U, info, margin):
+    # link of a recovery to its nominal (14 Dec): run id of the stage-2 nominal the fault state comes from,
+    # fault node on that nominal's grid and fault time [s] -> the whole flight can be rebuilt from the two npz
+    NO_LINK = dict(nominal_run='', fault_node=-1, t_fault=np.nan)   # nominals (None would need pickle to load)
+
+    def check_and_log(stage, flt, tf, o, sol, S, U, info, margin, link=None):
         # replay check of one solve (only if IPOPT solved it) and one row in the post-check log;
         # every solve (failed ones too) is saved as an npz first, its run_id goes into the log row
-        run_id = save_run(pc['runs_dir'], stage, o, sol, S, U, info, flt, t_frac=tf, alpha=alpha, margin=margin)
+        # returns the replay check and the run_id
+        run_id = save_run(pc['runs_dir'], stage, o, sol, S, U, info, flt, t_frac=tf, alpha=alpha, margin=margin,
+                          **(link or NO_LINK))
         row = dict(scenario=sim['scenario'], alpha=alpha, stage=stage, fault=flt['name'], t_frac=tf, N=o.N,
                    status=info['status'], iterations=info['iterations'], solve_time_s=info['solve_time'], T_s=info['T'],
                    sink_slack_max=info['sink_slack_max'], sink_slack_int=info['sink_slack_int'], run_id=run_id)
@@ -73,16 +80,17 @@ if __name__ == '__main__':
             print(f"post-check: lowest glide slope {chk['gamma_min_deg']:.1f} deg (counted below {pc['gamma_min_deg']}), "
                   f"largest |w| {chk['w_path_max_degps']:.1f} deg/s (counted above {pc['w_path_max_deg']})")
         post.log(**row)
-        return chk
+        return chk, run_id
 
-    def checked_solve(stage, s_start, flt, tf, margin=0.0, **solve_kw):
+    def checked_solve(stage, s_start, flt, tf, margin=0.0, link=None, **solve_kw):
         # solve (N steps) -> replay check -> if IPOPT solved it but the replay fails: solve once more with
         # horizon_retry steps (guess = the coarse solution resampled) -> replay check again
+        # link: nominal run id, fault node and time, saved with both solves
         o = ocp
         sol = o.solve(s_start, s_goal, fault=flt, margin=margin, **solve_kw)
         S, U, info = o.extract_sol(sol)
         print(f"{stage}: {info['status']}, {info['iterations']} iterations, {info['solve_time']:.1f} s, T = {info['T']:.2f} s")
-        chk = check_and_log(stage, flt, tf, o, sol, S, U, info, margin)
+        chk, run_id = check_and_log(stage, flt, tf, o, sol, S, U, info, margin, link)
         if info['success'] and not chk['replay_pass']:
             o = fine_ocp()
             print(f"replay failed -> solving again with N = {o.N}")
@@ -90,8 +98,8 @@ if __name__ == '__main__':
             S, U, info = o.extract_sol(sol)
             print(f"{stage} (N = {o.N}): {info['status']}, {info['iterations']} iterations, "
                   f"{info['solve_time']:.1f} s, T = {info['T']:.2f} s")
-            chk = check_and_log(stage, flt, tf, o, sol, S, U, info, margin)
-        return o, sol, S, U, info, chk
+            chk, run_id = check_and_log(stage, flt, tf, o, sol, S, U, info, margin, link)
+        return o, sol, S, U, info, chk, run_id      # run_id of the last solve (the player reads its npz)
 
     def finish(msg=None):
         # end of the run: running counts of the post-check log, the log plot if switched on, then exit
@@ -137,7 +145,8 @@ if __name__ == '__main__':
         return sol, S, U, info, note
 
     sol_nom1, S_nom1, U_nom1, info_nom1, note1 = solve_nominal(ocp_nom, x_init, k_lg1)
-    save_run(pc['runs_dir'], 'nominal', ocp_nom, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha)
+    save_run(pc['runs_dir'], 'nominal', ocp_nom, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha,
+             **NO_LINK)
     print(f"nominal stage 1 (N = {ocp_nom.N}): {info_nom1['status']}, {info_nom1['iterations']} iterations, "
           f"{info_nom1['solve_time']:.1f} s, T = {info_nom1['T']:.2f} s{note1}")
     if not info_nom1['success']:
@@ -148,7 +157,7 @@ if __name__ == '__main__':
     sol_nom, S_nom, U_nom, info_nom, note2 = solve_nominal(o_nom, resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N), k_lg)
     print(f"nominal stage 2 (N = {o_nom.N}): {info_nom['status']}, {info_nom['iterations']} iterations, "
           f"{info_nom['solve_time']:.1f} s, T = {info_nom['T']:.2f} s{note2}")
-    chk_nom = check_and_log('nominal', nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
+    chk_nom, nom_run = check_and_log('nominal', nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
     print(f"nominal (alpha {alpha}): fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
     if gated:
         ft = 0.3048
@@ -182,20 +191,21 @@ if __name__ == '__main__':
                          title=f"Nominal (alpha {alpha}): T = {info_nom['T']:.1f} s, "
                                f"fuel {info_nom['fuel']:.0f} kg")
         if config['visualization']['animate']:
-            visualize_3d(S_nom, time=t_nom)
+            print(f"3D player: {write_player(Path(pc['runs_dir']) / f'{nom_run}.npz')}")
         finish()
 
     # solve the OCP with the fault
     k_f = int(round(t_frac * N_nom))               # fault node on the nominal grid
     t_f = t_nom[k_f]
+    link = dict(nominal_run=nom_run, fault_node=k_f, t_fault=t_f)   # recovery starts at S_nom[k_f] (k_f 0: s0 = S_nom[0])
     if k_f == 0:
         # fault at the start: warm start from the stage-1 nominal (primal + multipliers, same N and same s0);
         # with gates the nominal OCP is a different problem (11 Dec) -> cold start from its solution instead
         if gated:
-            o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac,
+            o_rec, sol, S_opt, U_opt, info, chk, rec_run = checked_solve('recovery', s0, fault, t_frac, link=link,
                                                                 x_init=resample_guess(S_nom1, U_nom1, info_nom1['T'], ocp.N))
         else:
-            o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, warm=sol_nom1)
+            o_rec, sol, S_opt, U_opt, info, chk, rec_run = checked_solve('recovery', s0, fault, t_frac, link=link, warm=sol_nom1)
     else:
         # fault later: recovery OCP from the nominal state at node k_f (N 1000 nominal),
         # guess = nominal tail resampled onto the recovery grid (cold solver)
@@ -203,13 +213,14 @@ if __name__ == '__main__':
         x_init_f = resample_guess(S_nom[k_f:], U_nom[k_f:], info_nom['T'] * (N_nom - k_f) / N_nom, ocp.N)
         print(f"fault at t = {t_f:.1f} s (node {k_f}): z = {s0[2]:.0f} m, x = {s0[0]:.0f} m, "
               f"v = ({s0[3]:.1f}, {s0[5]:.1f}) m/s, m = {s0[vehicle.i_m]:.0f} kg")
-        o_rec, sol, S_opt, U_opt, info, chk = checked_solve('recovery', s0, fault, t_frac, x_init=x_init_f)
+        o_rec, sol, S_opt, U_opt, info, chk, rec_run = checked_solve('recovery', s0, fault, t_frac, link=link, x_init=x_init_f)
     print(f"cost {info['cost']:.4g}")
+    player_cmd = f"python -m utils.player3d {Path(pc['runs_dir']) / f'{rec_run}.npz'}"   # failed runs: no plots, player on request
     if not info['success']:
-        finish(f"NOT RECOVERED: {info['status']}, no plots")
+        finish(f"NOT RECOVERED: {info['status']}, no plots (3D player: {player_cmd})")
     if not chk['replay_pass']:
         finish(f"NOT RECOVERED: the replay at N = {o_rec.N} misses the landing limits "
-               f"({chk['worst_key']} at {chk['worst_ratio']:.3f} of the limit), no plots")
+               f"({chk['worst_key']} at {chk['worst_ratio']:.3f} of the limit), no plots (3D player: {player_cmd})")
     report(o_rec, sol, info)
 
     # the whole flight: nominal until the fault, then the recovery (time shifted to start at t_f)
@@ -230,6 +241,5 @@ if __name__ == '__main__':
                            f"(nominal {info_nom['fuel']:.0f} kg)")
 
     if config['visualization']['animate']:
-        visualize_3d(np.vstack([S_nom[:k_f], S_opt]), time=np.concatenate([t_nom[:k_f], t_rec]),
-                     t_fault=t_f, fault_name=fault['name'], ghost=S_nom[k_f:, 0:3])
+        print(f"3D player: {write_player(Path(pc['runs_dir']) / f'{rec_run}.npz')}")   # nominal joined through the link
     finish()
