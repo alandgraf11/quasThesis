@@ -31,8 +31,10 @@ def make_fault(vehicle, kind='none', actuator=0, value=None):
                 raise ValueError(f"weak engine with lam = {value} < delta_min = {vehicle.u_lb[i]}: "
                                  "the thrust floor can't be reached")
             u_lb[i] = vehicle.u_lb[i] / value
-            # fuel flow stays prop. to the commanded delta (flow[i] = 1): burns like a healthy engine,
-            # gives only lam * thrust (interim, open question MC_7)
+            # fuel flow prop. to the produced thrust, lam * delta (user 19 Dec, MC_7): weak = feed-pressure drop
+            # (Apollo 9 regulator 247 -> 188 psia; the cavitating venturis cut the flow at every setting), so the
+            # engine burns less and Isp stays 304 s. Was flow[i] = 1 (efficiency loss, Isp lam * 304 s)
+            flow[i] = value
     elif kind == 'out':
         lam[i] = 0.0
         if i < 2:

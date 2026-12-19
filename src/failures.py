@@ -109,6 +109,7 @@ def failure_row(d, run_id, vehicle, config):
     i_gear = len(g) - n_gear_rows(config, N)                              # landing-gear rows: the last ones
     n_land = n_land_rows(config)                                          # landing rows: r, tilt (+ v_h, w as magnitudes)
     land_b = {k: v * (1 - config['ocp']['backoff']) for k, v in config['ocp']['landing'].items() if k != 'norm'}   # limits the OCP aims at
+    land_b['v_z_max'] = config['ocp']['landing']['v_z_max'] * (1 - config['ocp'].get('backoff_vz', config['ocp']['backoff']))   # own v_z back-off (19 Dec)
     for i in np.where(np.maximum(lbg - g, g - ubg) > VIOL_TOL)[0]:
         if i >= i_gear:                                                   # pad k (nodes 1 ... N-1, 4 each) >= 0, last row: touchdown = 0
             k = (i - i_gear) // 4 + 1 if i < len(g) - 1 else N

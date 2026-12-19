@@ -35,6 +35,9 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         backoff = self.config['ocp']['backoff']
         for key in ('r', 'v_z_max', 'v_h_max', 'tilt_max_deg', 'w_max_deg'):
             land[key] *= (1 - backoff) 
+        # v_z gets its own, larger back-off (19 Dec): with gear, the LM can end up to ~5.7 cm above the ground at T
+        # (touchdown row vs. real lowest pad) and falls that after the cut-off, which only adds v_z (see config backoff_vz)
+        land['v_z_max'] = self.config['ocp']['landing']['v_z_max'] * (1 - self.config['ocp'].get('backoff_vz', backoff))
         Q_pN = self.config['ocp']['Q_pN']             # weight on the final distance from the target
 
         # casadi function of discrete dynamics

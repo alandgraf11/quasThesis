@@ -35,7 +35,11 @@ vehicle:
     pad_clear: 0.02    # [m] every pad at least this high on nodes 1 ... N-1 (user 14 Dec): no pad touches before the touchdown node.
                        #      With >= 0 the stuck-engine recovery touched with a pad 0.5 s before T at 12.6 deg/s and rolled on it (replay: touchdown there, fail). PLACEHOLDER
     td_eps: 0.005      # smoothing of the touchdown row at level: pads end at most r_pad * td_eps = 2 cm above the ground when level. PLACEHOLDER
-  m_dry: 7260         # [kg] = m_dry + m_ascent descent propellant. wrong since dry and ascent from apollo 15 -> different design 
+  m_dry: 7263.9       # [kg] lower limit of the vehicle mass (m >= m_dry): everything on board that the descent engines can't burn (user 19 Dec).
+                      #   LM-8 Ops Data Book SNA-8-D-027(III) Rev 2 (source3.pdf), all documented rows, lb -> kg:
+                      #   ascent stage dry 4,732.2 lb + descent stage dry 4,814.9 + APS propellant 5,211.0 + RCS propellant (loaded) 605.6
+                      #     [Table 3.4-1, pdf p. 484] + 2 crew + equipment 484.0 [Table 3.4-3, pdf p. 491] + DPS trapped inside tanks 166.5
+                      #     [Table 3.4-16, pdf p. 573] = 16,014.2 lb. Same LM-8 as m_start / mass_table; was 7260 (sheet: J-mission LM dry 4,900 + APS 2,360)
 
 propulsion:
   T_max: 22000        # thrust per main engine [N]
@@ -127,6 +131,11 @@ ocp:
     w_max_deg: 2.0     # max angular rate [deg/s]: sheet D35 "Combined angular rate upon touchdown" < 2 (source 6, p. 25); was 1 per axis
     norm: true         # true: v_h and w are magnitudes |v_h|, |w| (sheet: horizontal velocity, combined rate); false/missing: per axis (runs before 14 Dec)
   backoff: 0.05       # the OCP uses all 'landing' limits (r, v_z_max, v_h_max, tilt_max_deg, w_max_deg) times (1 - backoff); the replay check judges against the full values
+  backoff_vz: 0.07    # own back-off for v_z_max only (19 Dec; replaces backoff for v_z). Reason: the touchdown row td_z (rounded square, gear td_p)
+                      #   sits up to ~5.7 cm below the real lowest pad when the LM leans 5.7 deg toward the gap between two legs (exact toward a leg).
+                      #   The replay cuts the engines at T, so the LM falls that gap at lunar g: 1.14 m/s (5 %) -> 1.216 m/s > 1.2 (fail).
+                      #   7 % = 1.116 m/s absorbs a fall of 6.0 cm. The fall changes only v_z (no thrust, ~0.05 s), so r, v_h, tilt and w keep 5 %.
+                      #   14 Dec sweep: recovered engine-out runs (t 0.6) ended 0.2 % below the limit after the fall (gap 4.1 cm)
   glide_slope:        # z >= tan(gamma) * horizontal distance to the site, nodes 1 ... N-1 (cone with its tip at the site)
     gamma_deg: 5.0     # [deg] chosen 1 Dec (14 pushed the alpha 0.5 nominal into T_max; Apollo about 16, high gate itself at 15.4)
     eps: 1.0           # [m] smooths the distance at the site
