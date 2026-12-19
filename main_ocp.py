@@ -120,32 +120,46 @@ if __name__ == '__main__':
     x_init = apollo_gate_guess(vehicle, s0, hg['gates'], ocp.N) if sim['scenario'] == 'high_gate' else None
     nominal = make_fault(vehicle)                  # kind 'none'
     k_lg1 = None
+    gts = config['ocp']['gates']
+    apollo = ocp_nom.gates and ocp_nom.apollo       # APOLLO variant (19 Dec): replica nominal, see config ocp.gates.variant
+    stage_nom = 'nominal_apollo' if apollo else 'nominal'   # stage name in the run npz and the post-check log: keeps the two apart
+    k_vd1, T_fix = None, None
     if gated:
         # low-gate node: from config (picked by hand), else the guess node closest to the low-gate altitude
         S_guess = x_init[:vehicle.n_states * (ocp_nom.N + 1)].reshape(ocp_nom.N + 1, vehicle.n_states)
-        k_lg1 = config['ocp']['gates']['lg_node']
+        k_lg1 = gts['lg_node']
         if k_lg1 is None:
-            k_lg1 = int(np.argmin(np.abs(S_guess[:, 2] - config['ocp']['gates']['low_gate']['z'])))
-    def solve_nominal(o, x0, k):
+            k_lg1 = int(np.argmin(np.abs(S_guess[:, 2] - gts['low_gate']['z'])))
+    if apollo:
+        # 150 ft node: the vertical descent (150 ft at 3 fps down to the CoG height at touchdown) must end at T_target,
+        # (N - k) dt = descent time with dt = T_target / N  ->  T comes out at about T_target (old 50 s rule, user 19 Dec)
+        apc, vdc = gts['apollo'], gts['vertical_descent']
+        h_td = vehicle.mp.h_pad(S_guess[-1, vehicle.i_m]) if vehicle.gear else 0.0
+        vd_node_for = lambda N, D: N - int(round(D * N / apc['T_target']))
+        k_vd1 = apc['vd_node'] if apc['vd_node'] is not None else vd_node_for(ocp_nom.N, (vdc['z'] - h_td) / abs(vdc['vz']))
+        T_fix = apc['T_fix']
+        print(f"Apollo nominal: low gate node {k_lg1}, 150 ft node {k_vd1} (N {ocp_nom.N}), T_fix {T_fix}")
+    def solve_nominal(o, x0, k, k_vd=None):
         # 14 Dec: with gear, the touchdown row is solved as the circle first (td_beta 0, smooth) and then re-solved
         # warm as the rounded square (td_beta 1). Cold, the square stalled IPOPT (alpha 0.2 N 1000: 687 it, circle
         # then square warm: 92 + 24 it). info gets the iterations / time of both solves
+        # k_vd, T_fix: APOLLO variant only (None otherwise)
         if not vehicle.gear:
-            sol = o.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x0, lg_node=k)
+            sol = o.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x0, lg_node=k, vd_node=k_vd, T_fix=T_fix)
             return (sol,) + tuple(o.extract_sol(sol)) + ('',)
-        sol_c = o.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x0, lg_node=k, td_beta=0.0)
+        sol_c = o.solve(s0, s_goal, fault=nominal, margin=alpha, x_init=x0, lg_node=k, td_beta=0.0, vd_node=k_vd, T_fix=T_fix)
         S_c, U_c, info_c = o.extract_sol(sol_c)
         if not info_c['success']:
             return sol_c, S_c, U_c, info_c, ' (circle failed, square not tried)'
-        sol = o.solve(s0, s_goal, fault=nominal, margin=alpha, warm=sol_c, lg_node=k, td_beta=1.0)
+        sol = o.solve(s0, s_goal, fault=nominal, margin=alpha, warm=sol_c, lg_node=k, td_beta=1.0, vd_node=k_vd, T_fix=T_fix)
         S, U, info = o.extract_sol(sol)
         note = (f" (circle {info_c['iterations']} it {info_c['solve_time']:.1f} s, "
                 f"square warm {info['iterations']} it {info['solve_time']:.1f} s)")
         info['iterations'] += info_c['iterations']; info['solve_time'] += info_c['solve_time']
         return sol, S, U, info, note
 
-    sol_nom1, S_nom1, U_nom1, info_nom1, note1 = solve_nominal(ocp_nom, x_init, k_lg1)
-    save_run(pc['runs_dir'], 'nominal', ocp_nom, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha,
+    sol_nom1, S_nom1, U_nom1, info_nom1, note1 = solve_nominal(ocp_nom, x_init, k_lg1, k_vd1)
+    save_run(pc['runs_dir'], stage_nom, ocp_nom, sol_nom1, S_nom1, U_nom1, info_nom1, nominal, t_frac='', alpha=alpha, margin=alpha,
              **NO_LINK)
     print(f"nominal stage 1 (N = {ocp_nom.N}): {info_nom1['status']}, {info_nom1['iterations']} iterations, "
           f"{info_nom1['solve_time']:.1f} s, T = {info_nom1['T']:.2f} s{note1}")
@@ -154,10 +168,15 @@ if __name__ == '__main__':
         finish(f"STOP: nominal failed at N = {ocp_nom.N} ({info_nom1['status']}), no fault solve and no plots")
     o_nom = fine_ocp(gates=gated)
     k_lg = None if k_lg1 is None else int(round(k_lg1 * o_nom.N / ocp_nom.N))   # same low-gate time on the fine grid
-    sol_nom, S_nom, U_nom, info_nom, note2 = solve_nominal(o_nom, resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N), k_lg)
+    k_vd = None
+    if apollo:
+        # 150 ft node on the fine grid from the descent time stage 1 actually flew (or the config node scaled)
+        D1 = info_nom1['T'] * (ocp_nom.N - k_vd1) / ocp_nom.N
+        k_vd = vd_node_for(o_nom.N, D1) if apc['vd_node'] is None else int(round(k_vd1 * o_nom.N / ocp_nom.N))
+    sol_nom, S_nom, U_nom, info_nom, note2 = solve_nominal(o_nom, resample_guess(S_nom1, U_nom1, info_nom1['T'], o_nom.N), k_lg, k_vd)
     print(f"nominal stage 2 (N = {o_nom.N}): {info_nom['status']}, {info_nom['iterations']} iterations, "
           f"{info_nom['solve_time']:.1f} s, T = {info_nom['T']:.2f} s{note2}")
-    chk_nom, nom_run = check_and_log('nominal', nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
+    chk_nom, nom_run = check_and_log(stage_nom, nominal, '', o_nom, sol_nom, S_nom, U_nom, info_nom, alpha)
     print(f"nominal (alpha {alpha}): fuel {info_nom['fuel']:.1f} kg, max throttle {S_nom[:, 13:15].max():.2f}")
     if gated:
         ft = 0.3048
@@ -166,6 +185,10 @@ if __name__ == '__main__':
               f"range {(s_goal[0] - S_nom[k_lg, 0]) / ft:.0f} ft ({s_goal[0] - S_nom[k_lg, 0]:.0f} m), "
               f"v_x {S_nom[k_lg, 3] / ft:.1f} fps, v_z {S_nom[k_lg, 5] / ft:.1f} fps, tilt {tilt_lg:.1f} deg; "
               f"touchdown {np.hypot(S_nom[-1, 0] - s_goal[0], S_nom[-1, 1] - s_goal[1]):.3f} m from the site")
+        if apollo:
+            t_vd = info_nom['T'] * k_vd / o_nom.N
+            print(f"150 ft (node {k_vd}, t {t_vd:.1f} s): z {S_nom[k_vd, 2] / ft:.0f} ft ({S_nom[k_vd, 2]:.1f} m), "
+                  f"v_x {S_nom[k_vd, 3] / ft:.2f} fps, v_z {S_nom[k_vd, 5] / ft:.2f} fps; vertical descent {info_nom['T'] - t_vd:.1f} s")
     if not info_nom['success']:
         finish(f"STOP: nominal failed at N = {o_nom.N} ({info_nom['status']}), no fault solve and no plots")
     if not chk_nom['replay_pass']:
@@ -188,7 +211,7 @@ if __name__ == '__main__':
         if config['visualization']['plot']:
             plot_results(t_nom, S_nom, U_nom, vehicle, s_goal=s_goal, fault=nominal,
                          box=actuator_box(nominal, alpha),
-                         title=f"Nominal (alpha {alpha}): T = {info_nom['T']:.1f} s, "
+                         title=f"{'Apollo nominal' if apollo else 'Nominal'} (alpha {alpha}): T = {info_nom['T']:.1f} s, "
                                f"fuel {info_nom['fuel']:.0f} kg")
         if config['visualization']['animate']:
             print(f"3D player: {write_player(Path(pc['runs_dir']) / f'{nom_run}.npz')}")

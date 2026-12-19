@@ -144,7 +144,67 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         m_gp = ca.SX.sym('m_gp', N + 1)
         Sq = ca.SX.sym('sq', 0)                          # quadratic low-gate errors (none without gates)
         Sg = ca.SX.sym('sg', 0)                          # L1 slacks (none without gates)
-        if self.gates:
+        # APOLLO variant (19 Dec, tested in wip_apollo_19dec/): extra nominal, a replica of the Apollo 11 premission
+        # trajectory. Config ocp.gates.variant: 'standard' (block below, unchanged) | 'apollo' (this block).
+        # One-hot 150 ft node and masks are parameters too (solver built once)
+        c_vd = ca.SX.sym('c_vd', N + 1)                  # one-hot: node where the vertical descent starts (150 ft)
+        m_vd = ca.SX.sym('m_vd', N + 1)                  # mask: vertical-descent nodes (after the 150 ft node, before N)
+        m_ap = ca.SX.sym('m_ap', N + 1)                  # mask: approach-line nodes (start ... low gate, both excluded)
+        m_sun = ca.SX.sym('m_sun', N + 1)                # mask: sun-cone nodes (start ... 150 ft node)
+        self.apollo = bool(self.gates and self.config['ocp']['gates'].get('variant', 'standard') == 'apollo')
+        if self.apollo:
+            # ---- APOLLO replica (user decisions 19 Dec) ----
+            #   low gate HARD: equality rows z, range, v_x, v_z, tilt on the low-gate node (500 ft / 2000 ft / 60 fps / -16 fps / 16 deg)
+            #   approach line: straight (range, z) from the start (high gate) to the low-gate point -> L1 rows
+            #     (a hard line has no solution: start 16.0 deg, line 15.5 deg, low gate 14.9 deg flight-path angle; L1 holds
+            #     it to <= 0.11 m after the first 10 s)
+            #   glide path: straight (range, z) from the low gate to 150 ft above the site -> L1 rows (as in 'standard')
+            #   vertical descent from a FIXED node (chosen in main_ocp so T is about 208 s): 150 ft gate (z, v_h 0, v_z -3 fps)
+            #     on that node, then v_h 0, v_z -3 fps on every node after it -> L1 rows; no altitude switch
+            #   touchdown exactly on the site -> L1;  14 deg sun cone from the start to the 150 ft node -> hard
+            gt = self.config['ocp']['gates']
+            lg, vd, gp, apc = gt['low_gate'], gt['vertical_descent'], gt['glide_path'], gt['apollo']
+            pick = lambda row, c: ca.mtimes(row, c)      # value of a 1 x (N+1) row on a one-hot node
+            cos_tilt = 1 - 2 * (S[7, :]**2 + S[8, :]**2)
+            tilt = np.deg2rad(lg['tilt_deg'])
+            # hard low gate: the errors of the 'standard' rows (divided by the tolerance only for scaling) = 0
+            g_lgh = ca.vertcat((pick(S[2, :], c_lg) - lg['z']) / lg['tol']['z'],
+                               (pick(S[0, :] - S_goal[0, :], c_lg) + lg['range']) / lg['tol']['range'],
+                               (pick(S[3, :], c_lg) - lg['vx']) / lg['tol']['vx'],
+                               (pick(S[5, :], c_lg) - lg['vz']) / lg['tol']['vz'],
+                               (pick(cos_tilt, c_lg) - np.cos(tilt)) / (np.sin(tilt) * np.deg2rad(lg['tol']['tilt_deg'])))
+            # point rows (weight w per tolerance): touchdown on the site, 150 ft gate
+            e_td = ca.vertcat((S[0, N] - S_goal[0, N]) / gt['td_tol'], (S[1, N] - S_goal[1, N]) / gt['td_tol'])
+            e_150 = ca.vertcat((pick(S[2, :], c_vd) - vd['z']) / apc['tol_150_z'],
+                               pick(S[3, :], c_vd) / vd['tol']['vh'],
+                               (pick(S[5, :], c_vd) - vd['vz']) / vd['tol']['vz'])
+            e_pt = ca.vertcat(e_td, e_150)
+            # path rows: vertical descent, glide path, approach line (each node weighs w * dt / T_ref)
+            e_vd = ca.vertcat(*[ca.vertcat(m_vd[k] * S[3, k] / vd['tol']['vh'],
+                                           m_vd[k] * (S[5, k] - vd['vz']) / vd['tol']['vz']) for k in range(1, N)])
+            e_gp = ca.vertcat(*[m_gp[k] * (S[2, k] - vd['z'] - (lg['z'] - vd['z'])
+                                * (S_goal[0, k] - S[0, k]) / lg['range']) / gp['tol'] for k in range(1, N)])
+            rng0 = S_goal[0, 0] - s0[0]                  # start range (from the parameter s0: affine in S, sparse)
+            ap = apc['approach']
+            e_ap = ca.vertcat(*[m_ap[k] * (S[2, k] - lg['z'] - (s0[2] - lg['z'])
+                                * (S_goal[0, k] - S[0, k] - lg['range']) / (rng0 - lg['range'])) / ap['tol'] for k in range(1, N)])
+            e_l1 = ca.vertcat(e_pt, e_vd, e_gp, e_ap)
+            Sg = ca.SX.sym('sg', e_l1.shape[0])
+            g_l1 = ca.vertcat(Sg - e_l1, Sg + e_l1)      # both >= 0  ->  sg >= |e|
+            n_pt = e_pt.shape[0]
+            w_row = np.concatenate([np.full(e_vd.shape[0], vd['w'] / vd['T_ref']),
+                                    np.full(e_gp.shape[0], gp['w'] / gp['T_ref']),
+                                    np.full(e_ap.shape[0], ap['w'] / ap['T_ref'])])
+            cost += gt['w'] * ca.sum1(Sg[:n_pt]) + T[0] / N * ca.dot(w_row, Sg[n_pt:])
+            # sun cone (hard) on the masked nodes start ... 150 ft node
+            tan_s = np.tan(np.deg2rad(gt['sun_deg']))
+            g_sun = ca.vertcat(*[S[2, k] - m_sun[k] * tan_s * (ca.sqrt((S[0, k] - S_goal[0, k])**2
+                                 + (S[1, k] - S_goal[1, k])**2 + eps**2) - eps) for k in range(1, N)])
+            g = ca.vertcat(g, g_lgh, g_l1, g_sun)
+            lbg = np.concatenate([lbg, np.zeros(g_lgh.shape[0]), np.zeros(g_l1.shape[0]), np.zeros(N - 1)])
+            ubg = np.concatenate([ubg, np.zeros(g_lgh.shape[0]), np.full(g_l1.shape[0], np.inf), np.full(N - 1, np.inf)])
+            # ---- end APOLLO ----
+        elif self.gates:
             gt = self.config['ocp']['gates']
             lg, vd, gp = gt['low_gate'], gt['vertical_descent'], gt['glide_path']
             pick = lambda row: ca.mtimes(row, c_lg)      # value of a 1 x (N+1) row on the low-gate node
@@ -270,6 +330,8 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         p = ca.vertcat(s0, ca.vec(S_goal), lam, b_f, flow)
         if self.gates:
             p = ca.vertcat(p, c_lg, m_gp)                          # gates: low-gate node and glide-path mask
+            if self.apollo:
+                p = ca.vertcat(p, c_vd, m_vd, m_ap, m_sun)         # APOLLO: 150 ft node, vertical-descent / approach / sun masks
         if self.elastic:
             p = ca.vertcat(p, ub_el, lb_el)                        # the actuator box of this solve
         if self.vehicle.gear:
@@ -314,15 +376,27 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         self.lbg = lbg
         self.ubg = ubg
 
-    def gate_params(self, k_lg):
+    def gate_params(self, k_lg, k_vd=None):
         # gates: one-hot vector of the low-gate node + glide-path mask (nodes after the low gate)
         c_lg, m_gp = np.zeros(self.N + 1), np.zeros(self.N + 1)
         c_lg[k_lg] = 1.0
-        m_gp[k_lg + 1:self.N] = 1.0
-        return np.concatenate([c_lg, m_gp])
+        if not self.apollo:
+            m_gp[k_lg + 1:self.N] = 1.0
+            return np.concatenate([c_lg, m_gp])
+        # APOLLO: glide path up to the 150 ft node, vertical descent after it, approach line before the low gate
+        if k_vd is None or not k_lg < k_vd < self.N:
+            raise ValueError(f"APOLLO needs the 150 ft node between the low gate {k_lg} and N {self.N}, got {k_vd}")
+        c_vd, m_vd, m_ap, m_sun = (np.zeros(self.N + 1) for _ in range(4))
+        m_gp[k_lg + 1:k_vd] = 1.0
+        c_vd[k_vd] = 1.0
+        m_vd[k_vd + 1:self.N] = 1.0
+        m_ap[1:k_lg] = 1.0
+        m_sun[1:k_vd + 1] = 1.0
+        return np.concatenate([c_lg, m_gp, c_vd, m_vd, m_ap, m_sun])
 
     def solve(self, s0, s_goal, fault=None, x_init=None, T_init=20, warm=None, margin=0.0, lg_node=None,
-              td_beta=1.0): # solving the OCP; td_beta: touchdown row 0 circle ... 1 rounded square (gear only)
+              td_beta=1.0, vd_node=None, T_fix=None): # solving the OCP; td_beta: touchdown row 0 circle ... 1 rounded square (gear only)
+        # vd_node: APOLLO variant only, node where the vertical descent starts; T_fix: flight time fixed [s] (None = free)
         # faul: dict from src.faults.make_fault; None -> nominal
         # this function is vibe coded; don't worry too much about it, it's mostly ensuring that arrays have the right dimension
         # warm: solution of an earlier solve (e.g. the nominal case) -> warm start with its
@@ -397,7 +471,10 @@ class OCP_tracking(): # implements a finite horizon OCP with least squares cost 
         if self.gates:
             if fault['kind'] != 'none':                 # the gates shape the nominal only; a recovery must never be pulled onto them
                 raise ValueError(f"Apollo gates are for the nominal only, got fault '{fault['name']}'")
-            p = np.concatenate([p, self.gate_params(lg_node)])
+            p = np.concatenate([p, self.gate_params(lg_node, vd_node)])
+        if T_fix is not None:                           # APOLLO option (19 Dec): flight time fixed (user rule: if the node alone misses 208 s)
+            lbx[n_S + n_U:n_S + n_U + self.N] = T_fix
+            ubx[n_S + n_U:n_S + n_U + self.N] = T_fix
         if self.elastic:
             p = np.concatenate([p, u_ub, u_lb])
         if self.vehicle.gear:

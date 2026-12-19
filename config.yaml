@@ -168,6 +168,18 @@ ocp:
       T_ref: 57.0      # [s] Apollo low gate (10:06) -> 150 ft (about 11:04)
     sun_deg: 14.0      # hard cone: line of sight to the site >= 14 deg from the start to 150 ft (Bennett p. 9: sun angle 13.6 deg max; user 10 Dec)
     td_tol: 1.0        # [m] touchdown on the site (L1 rows on x_N, y_N), weight w. PLACEHOLDER
+    variant: standard  # standard | apollo (19 Dec): which nominal. apollo = replica of the Apollo 11 premission trajectory
+                       #   (tested in wip_apollo_19dec/): low gate HARD (equality, low_gate values above), approach line,
+                       #   vertical descent from a fixed node (T about 208 s) instead of the altitude switch. Recoveries never see either
+    apollo:            # only with variant apollo (user decisions 19 Dec: L1 approach line, T free, alpha 0.0)
+      T_target: 208.0  # [s] Apollo 11 high gate (8:26) -> touchdown (11:54): picks the 150 ft node
+      vd_node: null    # 150 ft node at N = horizon; null = from T_target and the descent time (150 ft at 3 fps down to the touchdown CoG height)
+      T_fix: null      # [s] flight time fixed (user rule: only if the node alone misses 208 s; alpha 0.45 needed it); null = free
+      tol_150_z: 5.0   # [m] 150 ft gate altitude tolerance (10 Dec scratch value). PLACEHOLDER
+      approach:        # straight line (range, z) from the start to the low-gate point, L1 rows (a hard line has no solution, 19 Dec)
+        tol: 10.0      # [m] 33 ft. PLACEHOLDER
+        w: 10.0        # whole section at the tolerance costs about w. PLACEHOLDER
+        T_ref: 100.0   # [s] Apollo high gate (8:26) -> low gate (10:06)
 
 
 post_check:           # recovery check after every solved OCP (flow of 30 Nov, in quas since 1 Dec)
